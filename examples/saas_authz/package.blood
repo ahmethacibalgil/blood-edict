@@ -1,0 +1,9 @@
+/// Runnable end-to-end SaaS authorization example using `edict` (`caps: []` engine + `.Stdio` CLI).
+Package {
+    name: "saas_authz"
+    entry: "saas_authz.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "edict" }
+    ]
+}

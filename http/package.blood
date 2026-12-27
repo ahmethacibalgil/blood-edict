@@ -1,0 +1,19 @@
+/// `edict.http`: Fail-closed `http.App` authorization middleware layer for Blood's `pkg/http`.
+///
+/// Wraps any `http.App` with `layer Guard: http.App needs { http.App, PrincipalResolver, edict.Authorizer }`,
+/// returning `401` JSON when unauthenticated and `403` JSON when denied before invoking the inner app.
+Package {
+    name: "edict.http"
+    version: "0.0.1"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "edict" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    batches: [
+        Batch { name: "edict.http", include: ["http/*.blood"], exclude: ["http/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["http/*_tests.blood"] }
+    ]
+}

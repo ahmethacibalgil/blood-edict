@@ -1,0 +1,59 @@
+/// Compile-time `service Authorizer` effect and reusable production/test layers.
+namespace edict
+
+/// Shareable authorization service resolved at compile time via `provide`.
+pub shareable service Authorizer {
+    /// Evaluates `req` and returns a complete explainable `Decision`.
+    fn authorize(req: Request) -> Decision
+}
+
+/// Evaluates `req` through the provided `Authorizer` service.
+pub fn check(req: Request) -> Decision needs { Authorizer } {
+    Authorizer.authorize(req)
+}
+
+/// Enforces `req` through the provided `Authorizer` service, failing with `Denied` on denial.
+pub fn enforce(req: Request) -> () needs { Authorizer } fails { Denied } {
+    let d = Authorizer.authorize(req)
+    if d.is_denied() {
+        let kind = d.deny_kind ?? .DefaultDeny
+        fail Denied {
+            kind,
+            forbidden_by: d.forbidden_by,
+            reason: d.reason,
+        }
+    }
+}
+
+/// Production layer backed by an immutable `PolicySet`.
+pub layer Authorizer.Static(move policy: PolicySet): Authorizer {
+    fn authorize(req: Request) -> Decision {
+        evaluate(policy, req)
+    }
+}
+
+/// Fail-closed layer that denies every request.
+pub layer Authorizer.DenyAll: Authorizer {
+    fn authorize(_req: Request) -> Decision {
+        Decision {
+            outcome: .Deny,
+            deny_kind: .Some(.DefaultDeny),
+            permitted_by: [],
+            forbidden_by: [],
+            reason: "denied: DenyAll authorizer",
+        }
+    }
+}
+
+/// Permissive unit-test layer that allows every request. Never use in production.
+pub layer Authorizer.AllowAll: Authorizer {
+    fn authorize(_req: Request) -> Decision {
+        Decision {
+            outcome: .Allow,
+            deny_kind: .None,
+            permitted_by: ["allow_all"],
+            forbidden_by: [],
+            reason: "allowed: AllowAll test authorizer",
+        }
+    }
+}

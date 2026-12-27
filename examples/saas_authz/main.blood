@@ -1,0 +1,73 @@
+/// Demonstrates `edict` RBAC + ABAC + tenant isolation, JSON policy round-trip, static linting,
+/// and compile-time `service Authorizer` wiring.
+namespace saas_authz
+
+priv fn build_policy() -> edict.PolicySet {
+    edict.PolicySet.new()
+        .with_role_parent("admin", "editor")
+        .with_role_parent("editor", "viewer")
+        .with_rule(
+            edict.Rule.permit("viewer_read_invoice")
+                .for_role("viewer")
+                .on_action(.Exact("invoice:read"))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(.SameTenant)
+        )
+        .with_rule(
+            edict.Rule.permit("admin_delete_invoice")
+                .for_role("admin")
+                .on_action(.Exact("invoice:delete"))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(.SameTenant)
+        )
+        .with_rule(
+            edict.Rule.forbid("forbid_suspended")
+                .when(.AttrEq { target: .Principal, key: "suspended", value: .Bool(true) })
+        )
+}
+
+priv fn run_check(label: str, req: edict.Request) -> () needs { edict.Authorizer, std.sys.Stdio } fails { std.sys.IoError } {
+    let d = edict.check(req)
+    std.sys.Stdio.write_out("${label}: ${d.outcome} (${d.reason})\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let original = build_policy()
+    let report = edict.analyze(original)
+    if !report.is_clean() {
+        std.sys.Stdio.eprintln("policy lint failed: ${report.findings.len()} finding(s)")
+        return 1u8
+    }
+
+    let json = std.json.encode<edict.PolicySet>(original)
+    let policy = try {
+        std.json.decode<edict.PolicySet>(json)?
+    } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("failed to decode policy JSON")
+            return 1u8
+        }
+    }
+
+    let admin = edict.Principal.new("User", "alice").with_role("admin").with_tenant("acme")
+    let suspended = edict.Principal.new("User", "dave")
+        .with_role("admin")
+        .with_tenant("acme")
+        .with_attr(edict.Attr.flag("suspended", true))
+    let acme_inv = edict.Resource.new("Invoice", "inv_42").with_tenant("acme")
+    let beta_inv = edict.Resource.new("Invoice", "inv_99").with_tenant("beta")
+
+    provide { edict.Authorizer.Static(policy) } {
+        try {
+            run_check("admin same-tenant delete", edict.Request.new(admin.clone(), "invoice:delete", acme_inv.clone()))?
+            run_check("admin cross-tenant read", edict.Request.new(admin, "invoice:read", beta_inv))?
+            run_check("suspended admin delete", edict.Request.new(suspended, "invoice:delete", acme_inv))?
+            0u8
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("io error: ${kind}")
+                1u8
+            }
+        }
+    }
+}

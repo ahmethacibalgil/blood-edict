@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            blood_host: macos-arm64
+          - os: ubuntu-24.04
+            blood_host: linux-x86_64
+          - os: ubuntu-24.04-arm
+            blood_host: linux-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -eu
+          archive="blood-${BLOOD_VERSION}-${{ matrix.blood_host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          mkdir -p "$HOME/.local/blood"
+          tmp="$(mktemp -d)"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  $archive$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256
+            else shasum -a 256 -c archive.sha256; fi
+          )
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          rm -rf "$tmp"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Check, lint, test, and run example
+        run: |
+          set -eu
+          blood check
+          blood lint
+          blood test
+          blood build saas_authz.main -o /tmp/blood-edict-saas-authz
+          /tmp/blood-edict-saas-authz
+          rm -f /tmp/blood-edict-saas-authz
+
+      - name: Verify external Git package consumption
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          repo="$tmp/blood-edict-repo"
+          cp -R . "$repo"
+          (
+            cd "$repo"
+            if [ ! -d .git ]; then
+              git init -q
+              git config user.email "ci@example.com"
+              git config user.name "CI"
+              git add .
+              git commit -q -m "ci snapshot"
+            fi
+            git tag -f ci-smoke HEAD
+          )
+          mkdir -p "$tmp/consumer"
+          cat > "$tmp/consumer/package.blood" << EOF
+          Package {
+              name: "ci_consumer"
+              version: "0.0.1"
+              caps: []
+              test_caps: []
+              deps: [
+                  Dep { name: "edict", source: .Git { url: "file://$repo", tag: "ci-smoke", path: "core" } }
+                  Dep { name: "edict.mcp", source: .Git { url: "file://$repo", tag: "ci-smoke", path: "mcp" } }
+              ]
+              test_deps: [
+                  Dep { name: "edict.verify", source: .Git { url: "file://$repo", tag: "ci-smoke", path: "verify" } }
+              ]
+          }
+          EOF
+          cat > "$tmp/consumer/main.blood" << 'EOF'
+          namespace ci_consumer
+
+          test "external consumer resolves edict, edict.mcp, and edict.verify" {
+              let p = edict.mcp.read_only_workspace_policy("/workspace", ["fs.read"])
+              let u = edict.verify.Universe.new()
+                  .with_principal(edict.Principal.new("Agent", "bot"))
+                  .with_action("mcp:tool:fs.read")
+                  .with_resource(edict.Resource.new("McpTool", "fs.read"))
+                  .with_context([edict.Attr.text("path", "/workspace/a.txt")])
+                  .with_context([edict.Attr.text("path", "/etc/passwd")])
+              let s = edict.verify.prove_invariants(p, u, [
+                  .NoPathEscape {
+                      action: .Exact("mcp:tool:fs.read"),
+                      attr_target: .Context,
+                      attr_key: "path",
+                      allowed_root: "/workspace",
+                  },
+                  .ForbidAlwaysWins,
+              ])
+              assert s.proved
+          }
+          EOF
+          cd "$tmp/consumer"
+          BLOOD_PKG_ALLOW_LOCAL=1 blood pkg lock
+          blood test

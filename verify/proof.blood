@@ -1,0 +1,483 @@
+/// Exhaustive `pkg/verify` model-checking driver and property-based algebra fuzzer for `edict`.
+namespace edict.verify
+
+/// State explored by `verify.Spec.try_explore`: `phase == 0` is the root, `phase == 1` is one
+/// evaluated request tuple `(p_idx, a_idx, r_idx, c_idx)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct CheckState {
+    pub phase: u8
+    pub p_idx: u64
+    pub a_idx: u64
+    pub r_idx: u64
+    pub c_idx: u64
+}
+
+/// Action selecting one concrete `(principal, action, resource, context)` tuple in `Universe`.
+@derive(Copy, Eq, Hash, Show)
+pub struct CheckAction {
+    pub p_idx: u64
+    pub a_idx: u64
+    pub r_idx: u64
+    pub c_idx: u64
+}
+
+/// `verify.Model` adapter over an `edict.PolicySet`, a finite `Universe`, and a list of
+/// `PolicyInvariant`s.
+pub struct PolicyModel {
+    pub policy: edict.PolicySet
+    pub universe: Universe
+    pub invariants: Vec<PolicyInvariant>
+}
+
+impl verify.Named<CheckAction> for PolicyModel {
+    fn action_name(m: PolicyModel, a: CheckAction) -> str {
+        match m.universe.request_at(a.p_idx, a.a_idx, a.r_idx, a.c_idx) {
+            .Some(req) => "${req.principal.entity.id}:${req.action}:${req.resource.entity.id}"
+            .None => "invalid_tuple"
+        }
+    }
+}
+
+impl verify.Model<CheckState, CheckAction> for PolicyModel {
+    fn init(_m: PolicyModel, mut out: Vec<CheckState>) {
+        out.push(CheckState { phase: 0u8, p_idx: 0u64, a_idx: 0u64, r_idx: 0u64, c_idx: 0u64 })
+    }
+
+    fn actions(m: PolicyModel, s: CheckState, mut out: Vec<CheckAction>) {
+        if s.phase != 0u8 { return }
+        let c_len = m.universe.context_count()
+        for p_idx in 0u64..m.universe.principals.len() {
+            for a_idx in 0u64..m.universe.actions.len() {
+                for r_idx in 0u64..m.universe.resources.len() {
+                    for c_idx in 0u64..c_len {
+                        out.push(CheckAction { p_idx, a_idx, r_idx, c_idx })
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(m: PolicyModel, s: CheckState, a: CheckAction) -> Option<CheckState> {
+        if s.phase != 0u8 { return .None }
+        if a.p_idx >= m.universe.principals.len()
+            || a.a_idx >= m.universe.actions.len()
+            || a.r_idx >= m.universe.resources.len()
+            || a.c_idx >= m.universe.context_count()
+        {
+            return .None
+        }
+        .Some(CheckState {
+            phase: 1u8,
+            p_idx: a.p_idx,
+            a_idx: a.a_idx,
+            r_idx: a.r_idx,
+            c_idx: a.c_idx,
+        })
+    }
+
+    fn check(m: PolicyModel, s: CheckState, mut broken: Vec<verify.FailureId>) {
+        if s.phase != 1u8 { return }
+        let .Some(req) = m.universe.request_at(s.p_idx, s.a_idx, s.r_idx, s.c_idx) else { return }
+        let d = edict.evaluate(m.policy, req)
+        for inv in m.invariants {
+            if !inv.holds(m.policy, req, d) {
+                broken.push(verify.FailureId.invariant("policy", .Custom(inv.label())))
+            }
+        }
+    }
+}
+
+/// Concrete counterexample explaining which invariant broke on which request and decision.
+@derive(Eq, Show)
+pub struct Violation {
+    pub invariant: str
+    pub request: edict.Request
+    pub decision: edict.Decision
+}
+
+/// High-level summary returned by `prove_invariants`.
+@derive(Eq, Show)
+pub struct ProofSummary {
+    pub proved: bool
+    pub bounded: bool
+    pub states_checked: u64
+    pub edges_checked: u64
+    pub violation: Option<Violation> = .None
+    pub detail: str = ""
+}
+
+/// Runs `verify.Spec.try_explore` directly over `(policy, universe, invariants)` and returns the
+/// raw `verify.Proof<CheckAction>`, ready for `verify.breaks` / `verify.assert_all_break`.
+pub fn try_explore_policy(
+    move policy: edict.PolicySet,
+    move universe: Universe,
+    move invariants: Vec<PolicyInvariant>,
+    max_states: u64 = 16384u64,
+    name: str = "edict.policy",
+) -> verify.Proof<CheckAction> {
+    let sp = verify.spec<PolicyModel, CheckState, CheckAction>(PolicyModel {
+        policy: move policy,
+        universe: move universe,
+        invariants: move invariants,
+    })
+    sp.try_explore(.{ name: name.clone(), max_states: .Some(max_states), max_depth: .Some(4u64), deadlock: false }).verdict
+}
+
+/// Exhaustively verifies every invariant across `universe` using `pkg/verify` BFS model checking.
+///
+/// Returns `proved: true` only when `verify.Proof.Proved` certifies the entire finite universe
+/// without hitting `max_states`. On violation, decodes the witness trace back into a concrete
+/// `(Request, Decision)` counterexample.
+pub fn prove_invariants(
+    policy: edict.PolicySet,
+    universe: Universe,
+    invariants: Vec<PolicyInvariant>,
+    max_states: u64 = 16384u64,
+    name: str = "edict.policy",
+) -> ProofSummary {
+    let proof = try_explore_policy(
+        policy.clone(),
+        universe.clone(),
+        invariants.clone(),
+        max_states,
+        name,
+    )
+    match proof {
+        .Proved { stats } => {
+            match stats {
+                .Graph { states, edges, .. } => ProofSummary {
+                    proved: true,
+                    bounded: false,
+                    states_checked: states,
+                    edges_checked: edges,
+                    detail: "proved across $states states and $edges transitions",
+                }
+                _ => ProofSummary {
+                    proved: true,
+                    bounded: false,
+                    states_checked: 0u64,
+                    edges_checked: 0u64,
+                    detail: "proved",
+                }
+            }
+        }
+        .Bounded { states, edges, .. } => ProofSummary {
+            proved: false,
+            bounded: true,
+            states_checked: states,
+            edges_checked: edges,
+            detail: "bounded: reached max_states ($states states, $edges edges) before exhausting universe",
+        }
+        .Violated { id, detail, witness, .. } => {
+            let mut_viol: Option<Violation> = .None
+            match witness {
+                .Trace { steps, .. } => {
+                    if !steps.is_empty() {
+                        let a = steps[0u64]
+                        if universe.request_at(a.p_idx, a.a_idx, a.r_idx, a.c_idx) is .Some(req) {
+                            let d = edict.evaluate(policy, req)
+                            mut_viol = .Some(Violation {
+                                invariant: id.kind.text(),
+                                request: move req,
+                                decision: move d,
+                            })
+                        }
+                    }
+                }
+                _ => ()
+            }
+            ProofSummary {
+                proved: false,
+                bounded: false,
+                states_checked: 0u64,
+                edges_checked: 0u64,
+                violation: move mut_viol,
+                detail,
+            }
+        }
+        .Sampled { accepted, .. } => ProofSummary {
+            proved: false,
+            bounded: false,
+            states_checked: accepted,
+            edges_checked: 0u64,
+            detail: "sampled only (not an exhaustive proof)",
+        }
+        .Unknown { detail, .. } => ProofSummary {
+            proved: false,
+            bounded: false,
+            states_checked: 0u64,
+            edges_checked: 0u64,
+            detail,
+        }
+    }
+}
+
+priv fn reverse_policy_rules(p: edict.PolicySet) -> edict.PolicySet {
+    let rev: Vec<edict.Rule> = []
+    let n = p.rules.len()
+    for i in 0u64..n {
+        rev.push(p.rules[n - 1u64 - i].clone())
+    }
+    edict.PolicySet {
+        rules: rev,
+        roles: p.roles.clone(),
+        max_condition_depth: p.max_condition_depth,
+        max_role_depth: p.max_role_depth,
+    }
+}
+
+priv struct PolicyAtoms {
+    principal_kinds: Vec<str> = []
+    principal_ids: Vec<str> = []
+    roles: Vec<str> = []
+    actions: Vec<str> = []
+    resource_kinds: Vec<str> = []
+    resource_ids: Vec<str> = []
+    principal_attrs: Vec<edict.Attr> = []
+    resource_attrs: Vec<edict.Attr> = []
+    context_attrs: Vec<edict.Attr> = []
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, s: str) {
+    if !xs.contains(s) {
+        xs.push(s.clone())
+    }
+}
+
+priv fn push_unique_attr(mut xs: Vec<edict.Attr>, move a: edict.Attr) {
+    if !xs.contains(a) {
+        xs.push(move a)
+    }
+}
+
+priv fn collect_matcher_samples(m: edict.Matcher, mut out: Vec<str>) {
+    match m {
+        .Any => ()
+        .Exact(s) => push_unique_str(mut out, s)
+        .OneOf(xs) => {
+            for x in xs {
+                push_unique_str(mut out, x)
+            }
+        }
+        .Prefix(p) => {
+            push_unique_str(mut out, p)
+            push_unique_str(mut out, "${p}sample")
+        }
+        .PathUnder(root) => {
+            push_unique_str(mut out, "${root}/ok.txt")
+            push_unique_str(mut out, "${root}-evil/secret.txt")
+            push_unique_str(mut out, "${root}/../etc/passwd")
+        }
+    }
+}
+
+priv fn push_target_attr(mut atoms: PolicyAtoms, target: edict.AttrTarget, move attr: edict.Attr) {
+    match target {
+        .Principal => push_unique_attr(mut atoms.principal_attrs, move attr)
+        .Resource => push_unique_attr(mut atoms.resource_attrs, move attr)
+        .Context => push_unique_attr(mut atoms.context_attrs, move attr)
+    }
+}
+
+priv fn collect_condition_atoms(cond: edict.Condition, mut atoms: PolicyAtoms, depth: u64) {
+    if depth > 32u64 { return }
+    match cond {
+        .Always | .SameTenant | .IsOwner => ()
+        .HasRole(r) => push_unique_str(mut atoms.roles, r)
+        .AttrEq { target, key, value } => {
+            push_target_attr(mut atoms, target, edict.Attr { key: key.clone(), value: value.clone() })
+            match value {
+                .Bool(b) => push_target_attr(mut atoms, target, edict.Attr.flag(key, !b))
+                .Str(_) => push_target_attr(mut atoms, target, edict.Attr.text(key, "__other__"))
+                .Int(n) => push_target_attr(mut atoms, target, edict.Attr.int(key, n.saturating_add(1i64)))
+                _ => ()
+            }
+        }
+        .AttrIn { target, key, values } => {
+            for v in values {
+                push_target_attr(mut atoms, target, edict.Attr.text(key, v))
+            }
+            push_target_attr(mut atoms, target, edict.Attr.text(key, "__outside__"))
+        }
+        .AttrIntGte { target, key, min } => {
+            push_target_attr(mut atoms, target, edict.Attr.int(key, min.saturating_sub(1i64)))
+            push_target_attr(mut atoms, target, edict.Attr.int(key, min))
+            push_target_attr(mut atoms, target, edict.Attr.int(key, min.saturating_add(1i64)))
+        }
+        .AttrIntLte { target, key, max } => {
+            push_target_attr(mut atoms, target, edict.Attr.int(key, max.saturating_sub(1i64)))
+            push_target_attr(mut atoms, target, edict.Attr.int(key, max))
+            push_target_attr(mut atoms, target, edict.Attr.int(key, max.saturating_add(1i64)))
+        }
+        .AttrPathUnder { target, key, root } => {
+            push_target_attr(mut atoms, target, edict.Attr.text(key, "${root}/ok.txt"))
+            push_target_attr(mut atoms, target, edict.Attr.text(key, "${root}/sub/../ok.txt"))
+            push_target_attr(mut atoms, target, edict.Attr.text(key, "${root}-evil/secret.txt"))
+            push_target_attr(mut atoms, target, edict.Attr.text(key, "${root}/../etc/passwd"))
+            push_target_attr(mut atoms, target, edict.Attr.text(key, "relative/escape.txt"))
+        }
+        .All(items) | .Any(items) | .NoneOf(items) => {
+            for item in items {
+                collect_condition_atoms(item, mut atoms, depth + 1u64)
+            }
+        }
+    }
+}
+
+priv fn extract_policy_atoms(policy: edict.PolicySet) -> PolicyAtoms {
+    let atoms = PolicyAtoms {}
+    for e in policy.roles.edges {
+        push_unique_str(mut atoms.roles, e.role)
+        push_unique_str(mut atoms.roles, e.inherits)
+    }
+    for r in policy.rules {
+        collect_matcher_samples(r.principal_kind, mut atoms.principal_kinds)
+        collect_matcher_samples(r.principal_id, mut atoms.principal_ids)
+        if r.role is .Some(role_name) {
+            push_unique_str(mut atoms.roles, role_name)
+        }
+        collect_matcher_samples(r.action, mut atoms.actions)
+        collect_matcher_samples(r.resource_kind, mut atoms.resource_kinds)
+        collect_matcher_samples(r.resource_id, mut atoms.resource_ids)
+        collect_condition_atoms(r.condition, mut atoms, 0u64)
+    }
+
+    // Ensure every dimension has domain-neutral + adversarial fallbacks.
+    push_unique_str(mut atoms.principal_kinds, "User")
+    push_unique_str(mut atoms.principal_kinds, "__other_principal_kind__")
+    push_unique_str(mut atoms.principal_ids, "actor_a")
+    push_unique_str(mut atoms.principal_ids, "actor_b")
+    push_unique_str(mut atoms.roles, "__no_role__")
+    push_unique_str(mut atoms.actions, "__other_action__")
+    push_unique_str(mut atoms.resource_kinds, "Resource")
+    push_unique_str(mut atoms.resource_kinds, "__other_resource_kind__")
+    push_unique_str(mut atoms.resource_ids, "res_1")
+    push_unique_str(mut atoms.resource_ids, "res_2")
+    atoms
+}
+
+priv fn draw_request_from_atoms(mut t: std.Tape, atoms: PolicyAtoms) -> edict.Request {
+    let tenants: [str] = ["tenant_a", "tenant_b", ""]
+    let pk = atoms.principal_kinds[t.pick(atoms.principal_kinds.len())]
+    let pid = atoms.principal_ids[t.pick(atoms.principal_ids.len())]
+    let role = atoms.roles[t.pick(atoms.roles.len())]
+    let pt = tenants[t.pick(tenants.len())]
+
+    let p = edict.Principal.new(pk, pid)
+    if role != "__no_role__" {
+        p = p.with_role(role)
+    }
+    if pt.len() > 0u64 {
+        p = p.with_tenant(pt)
+    }
+    if !atoms.principal_attrs.is_empty() && t.bool() {
+        let a = atoms.principal_attrs[t.pick(atoms.principal_attrs.len())].clone()
+        p = p.with_attr(move a)
+    }
+
+    let act = atoms.actions[t.pick(atoms.actions.len())]
+    let rk = atoms.resource_kinds[t.pick(atoms.resource_kinds.len())]
+    let rid = atoms.resource_ids[t.pick(atoms.resource_ids.len())]
+    let rt = tenants[t.pick(tenants.len())]
+
+    let res = edict.Resource.new(rk, rid)
+    if rt.len() > 0u64 {
+        res = res.with_tenant(rt)
+    }
+    if t.bool() {
+        res = res.with_owner(p.entity.clone())
+    } else if t.bool() {
+        res = res.with_owner(edict.Entity.new(pk, "__other_owner__"))
+    }
+    if !atoms.resource_attrs.is_empty() && t.bool() {
+        let a = atoms.resource_attrs[t.pick(atoms.resource_attrs.len())].clone()
+        res = res.with_attr(move a)
+    }
+
+    let req = edict.Request.new(move p, act, move res)
+    if !atoms.context_attrs.is_empty() && t.bool() {
+        let a = atoms.context_attrs[t.pick(atoms.context_attrs.len())].clone()
+        req = req.with_context(move a)
+    }
+    req
+}
+
+priv fn check_algebra_laws(
+    policy: edict.PolicySet,
+    reversed: edict.PolicySet,
+    extra_forbid: edict.PolicySet,
+    extra_permit: edict.PolicySet,
+    req: edict.Request,
+) -> bool {
+    let d = edict.evaluate(policy, req)
+    let d_rev = edict.evaluate(reversed, req)
+    let d_forbid = edict.evaluate(extra_forbid, req)
+    let d_permit = edict.evaluate(extra_permit, req)
+
+    let forbid_wins = d.forbidden_by.is_empty() || d.is_denied()
+    let order_independent = d.outcome == d_rev.outcome
+    let forbid_monotone = !(d.is_denied() && d_forbid.is_allowed())
+    let permit_monotone = !(d.is_allowed() && d_permit.is_denied())
+
+    forbid_wins && order_independent && forbid_monotone && permit_monotone
+}
+
+/// Property-based fuzz check over `policy` using `verify.check` (`std.Tape` with ShortLex shrinking).
+///
+/// Automatically extracts domain atoms (kinds, IDs, roles, actions, attribute keys/values, and
+/// path roots) directly from `policy` so fuzz trials exercise any user domain rather than fixed
+/// sample names. Verifies four fundamental policy-algebra laws across `trials` generated requests:
+/// 1. `Forbid` always overrides `Permit`.
+/// 2. Rule order independence (reversing `policy.rules` never changes `Outcome`).
+/// 3. `Forbid` monotonicity (appending a `Forbid` rule never flips `Deny` -> `Allow`).
+/// 4. `Permit` monotonicity (appending a `Permit` rule never flips `Allow` -> `Deny`).
+pub fn check_policy_algebra(policy: edict.PolicySet, seed: u64 = 1u64, trials: u64 = 200u64) -> verify.Proof<()> {
+    let atoms = extract_policy_atoms(policy)
+    let reversed = reverse_policy_rules(policy)
+    let forbid_action = atoms.actions[0u64].clone()
+    let permit_action = if atoms.actions.len() > 1u64 { atoms.actions[1u64].clone() } else { atoms.actions[0u64].clone() }
+
+    let extra_forbid = policy.clone().with_rule(
+        edict.Rule.forbid("fuzz_extra_forbid").on_action(.Exact(forbid_action))
+    )
+    let extra_permit = policy.clone().with_rule(
+        edict.Rule.permit("fuzz_extra_permit").on_action(.Exact(permit_action))
+    )
+
+    verify.check(.{ name: "edict.algebra", seed, trials }) { mut t =>
+        let req = draw_request_from_atoms(mut t, atoms)
+        check_algebra_laws(policy, reversed, extra_forbid, extra_permit, req)
+    }
+}
+
+/// Property-based fuzz check over `policy` drawing concrete requests from a caller-provided
+/// `Universe`. Useful when `Universe` is too large for exhaustive BFS (`prove_invariants`).
+pub fn check_policy_algebra_in(
+    policy: edict.PolicySet,
+    universe: Universe,
+    seed: u64 = 1u64,
+    trials: u64 = 200u64,
+) -> verify.Proof<()> {
+    let reversed = reverse_policy_rules(policy)
+    let forbid_action = if !universe.actions.is_empty() { universe.actions[0u64].clone() } else { "__forbid__" }
+    let permit_action = if universe.actions.len() > 1u64 { universe.actions[1u64].clone() } else { forbid_action.clone() }
+
+    let extra_forbid = policy.clone().with_rule(
+        edict.Rule.forbid("fuzz_extra_forbid").on_action(.Exact(forbid_action))
+    )
+    let extra_permit = policy.clone().with_rule(
+        edict.Rule.permit("fuzz_extra_permit").on_action(.Exact(permit_action))
+    )
+
+    verify.check(.{ name: "edict.algebra.universe", seed, trials }) { mut t =>
+        if universe.principals.is_empty() || universe.actions.is_empty() || universe.resources.is_empty() {
+            return true
+        }
+        let p_idx = t.pick(universe.principals.len())
+        let a_idx = t.pick(universe.actions.len())
+        let r_idx = t.pick(universe.resources.len())
+        let c_idx = t.pick(universe.context_count())
+        let .Some(req) = universe.request_at(p_idx, a_idx, r_idx, c_idx) else { return true }
+        check_algebra_laws(policy, reversed, extra_forbid, extra_permit, req)
+    }
+}

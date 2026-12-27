@@ -1,0 +1,194 @@
+/// Core authorization domain types: `Entity`, `Value`, `Attr`, `Principal`, `Resource`, `Request`.
+///
+/// Attributes are stored in bounded `Vec<Attr>` rather than unseeded `std.Map` so untrusted
+/// per-request keys cannot trigger HashDoS while keeping `caps: []` (zero `.Random` requirement).
+namespace edict
+
+/// Maximum number of attributes searched on a single entity/context before lookups fail closed.
+pub const MAX_ATTRS: u64 = 128u64
+
+/// Typed identity (`kind` + `id`), e.g. `Entity.new("User", "alice")` or `Entity.new("Invoice", "inv_42")`.
+@derive(Eq, Hash, Show, std.Json)
+pub struct Entity {
+    pub kind: str
+    pub id: str
+}
+
+/// Creates a new `Entity`.
+pub fn Entity.new(kind: str, id: str) -> Entity {
+    Entity { kind: kind.clone(), id: id.clone() }
+}
+
+/// Typed attribute value used on principals, resources, and request context.
+@derive(Eq, Show, std.Json)
+pub enum Value {
+    Bool(bool)
+    Int(i64)
+    Str(str)
+    Entity(Entity)
+    StrList(Vec<str>)
+}
+
+/// Named attribute entry.
+@derive(Eq, Show, std.Json)
+pub struct Attr {
+    pub key: str
+    pub value: Value
+}
+
+/// Creates a string attribute.
+pub fn Attr.text(key: str, value: str) -> Attr {
+    Attr { key: key.clone(), value: .Str(value.clone()) }
+}
+
+/// Creates a boolean attribute.
+pub fn Attr.flag(key: str, value: bool) -> Attr {
+    Attr { key: key.clone(), value: .Bool(value) }
+}
+
+/// Creates an integer attribute.
+pub fn Attr.int(key: str, value: i64) -> Attr {
+    Attr { key: key.clone(), value: .Int(value) }
+}
+
+/// Creates an entity attribute.
+pub fn Attr.entity(key: str, move value: Entity) -> Attr {
+    Attr { key: key.clone(), value: .Entity(move value) }
+}
+
+/// Creates a string-list attribute.
+pub fn Attr.str_list(key: str, move values: Vec<str>) -> Attr {
+    Attr { key: key.clone(), value: .StrList(move values) }
+}
+
+/// Which attribute bag a condition inspects.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AttrTarget {
+    Principal
+    Resource
+    Context
+}
+
+/// Actor requesting an action (user, service account, or AI agent).
+@derive(Eq, Show, std.Json)
+pub struct Principal {
+    pub entity: Entity
+    pub roles: Vec<str> = []
+    pub tenant: Option<str> = .None
+    pub attrs: Vec<Attr> = []
+}
+
+/// Creates a `Principal` with `kind` and `id`.
+pub fn Principal.new(kind: str, id: str) -> Principal {
+    Principal { entity: Entity.new(kind, id) }
+}
+
+/// Appends a role to `p` (deduplicated).
+pub fn Principal.with_role(move p: Principal, role: str) -> Principal {
+    let roles = p.roles
+    if !roles.contains(role) {
+        roles.push(role.clone())
+    }
+    Principal { roles, ..p }
+}
+
+/// Appends multiple roles to `p` (deduplicated).
+pub fn Principal.with_roles(move p: Principal, extra: [str]) -> Principal {
+    let roles = p.roles
+    for r in extra {
+        if !roles.contains(r) {
+            roles.push(r.clone())
+        }
+    }
+    Principal { roles, ..p }
+}
+
+/// Sets `tenant` on `p`.
+pub fn Principal.with_tenant(move p: Principal, tenant: str) -> Principal {
+    Principal { tenant: .Some(tenant.clone()), ..p }
+}
+
+/// Sets or replaces an attribute on `p`.
+pub fn Principal.with_attr(move p: Principal, move attr: Attr) -> Principal {
+    let attrs = p.attrs
+    upsert_attr(mut attrs, move attr)
+    Principal { attrs, ..p }
+}
+
+/// Target object an action operates on.
+@derive(Eq, Show, std.Json)
+pub struct Resource {
+    pub entity: Entity
+    pub owner: Option<Entity> = .None
+    pub tenant: Option<str> = .None
+    pub attrs: Vec<Attr> = []
+}
+
+/// Creates a `Resource` with `kind` and `id`.
+pub fn Resource.new(kind: str, id: str) -> Resource {
+    Resource { entity: Entity.new(kind, id) }
+}
+
+/// Sets `owner` on `r`.
+pub fn Resource.with_owner(move r: Resource, move owner: Entity) -> Resource {
+    Resource { owner: .Some(move owner), ..r }
+}
+
+/// Sets `tenant` on `r`.
+pub fn Resource.with_tenant(move r: Resource, tenant: str) -> Resource {
+    Resource { tenant: .Some(tenant.clone()), ..r }
+}
+
+/// Sets or replaces an attribute on `r`.
+pub fn Resource.with_attr(move r: Resource, move attr: Attr) -> Resource {
+    let attrs = r.attrs
+    upsert_attr(mut attrs, move attr)
+    Resource { attrs, ..r }
+}
+
+/// Authorization query evaluated against a `PolicySet`.
+@derive(Eq, Show, std.Json)
+pub struct Request {
+    pub principal: Principal
+    pub action: str
+    pub resource: Resource
+    pub context: Vec<Attr> = []
+}
+
+/// Creates a `Request`.
+pub fn Request.new(move principal: Principal, action: str, move resource: Resource) -> Request {
+    Request {
+        principal: move principal,
+        action: action.clone(),
+        resource: move resource,
+    }
+}
+
+/// Sets or replaces a request context attribute.
+pub fn Request.with_context(move req: Request, move attr: Attr) -> Request {
+    let context = req.context
+    upsert_attr(mut context, move attr)
+    Request { context, ..req }
+}
+
+/// Replaces an existing attribute with the same key or appends it.
+pub fn upsert_attr(mut attrs: Vec<Attr>, move attr: Attr) {
+    for i in 0u64..attrs.len() {
+        if attrs[i].key == attr.key {
+            let _ = try { let _ = attrs.replace(i, move attr)?; true } catch { NotFound {} => false }
+            return
+        }
+    }
+    attrs.push(move attr)
+}
+
+/// Looks up `key` in `attrs`, returning a cloned `Value` when found within `MAX_ATTRS`.
+pub fn find_attr(attrs: [Attr], key: str) -> Option<Value> {
+    let limit = if attrs.len() > MAX_ATTRS { MAX_ATTRS } else { attrs.len() }
+    for i in 0u64..limit {
+        if attrs[i].key == key {
+            return .Some(attrs[i].value.clone())
+        }
+    }
+    .None
+}

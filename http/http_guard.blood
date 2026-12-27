@@ -1,0 +1,198 @@
+/// Fail-closed HTTP authorization middleware (`layer Guard: http.App`) backed by `edict`.
+namespace edict.http
+
+/// Reason an inbound HTTP request path was rejected before authorization evaluation.
+@derive(Copy, Eq, Hash, Show)
+pub enum PathError {
+    InvalidUtf8
+    InvalidByte
+    EncodedTraversal
+}
+
+/// Service that resolves an authenticated `edict.Principal` from an inbound `http.Request`.
+///
+/// Returning `.None` signals an unauthenticated request; `Guard` fails closed with `401`.
+pub shareable service PrincipalResolver {
+    fn resolve(req: http.Request) -> Option<edict.Principal>
+}
+
+/// Test/static layer returning a fixed `Principal` for every request.
+pub layer PrincipalResolver.Fixed(move principal: edict.Principal): PrincipalResolver {
+    fn resolve(_req: http.Request) -> Option<edict.Principal> {
+        .Some(principal.clone())
+    }
+}
+
+/// Fail-closed layer treating every request as unauthenticated (`401`).
+pub layer PrincipalResolver.Anonymous: PrincipalResolver {
+    fn resolve(_req: http.Request) -> Option<edict.Principal> {
+        .None
+    }
+}
+
+/// Service that resolves the target `edict.Resource` (kind, ID, tenant, owner, attrs) from an
+/// inbound `http.Request` and its validated UTF-8 `path`.
+///
+/// Production multi-tenant APIs should implement this service using trusted route/database lookups
+/// (so `resource.tenant` and `resource.owner` reflect authoritative ownership rather than
+/// client-controlled headers).
+pub shareable service ResourceResolver {
+    fn resolve(req: http.Request, path: str) -> edict.Resource
+}
+
+/// Default safe layer that maps an HTTP request to `Resource("HttpRoute", path)` with optional
+/// `route_pattern`, without trusting any client-supplied tenant header.
+pub layer ResourceResolver.RouteOnly: ResourceResolver {
+    fn resolve(req: http.Request, path: str) -> edict.Resource {
+        let res = edict.Resource.new("HttpRoute", path)
+        if req.pattern.len() > 0u64 {
+            res = res.with_attr(edict.Attr.text("route_pattern", req.pattern))
+        }
+        res
+    }
+}
+
+/// Gateway layer that populates `resource.tenant` from `header_name`.
+///
+/// Security boundary: ONLY use this layer behind a trusted reverse proxy or API gateway that
+/// strips client-supplied `header_name` headers and injects an authenticated tenant value.
+/// Never expose this layer directly to untrusted clients for multi-tenant isolation.
+pub layer ResourceResolver.TrustedTenantHeader(move header_name: str): ResourceResolver {
+    fn resolve(req: http.Request, path: str) -> edict.Resource {
+        let res = edict.Resource.new("HttpRoute", path)
+        if req.pattern.len() > 0u64 {
+            res = res.with_attr(edict.Attr.text("route_pattern", req.pattern))
+        }
+        if header_name.len() > 0u64 {
+            if http.request_header(req.wire(), req.rx.view_of(), header_name) is .Some(t) {
+                if t.len() > 0u64 {
+                    res = res.with_tenant(t)
+                }
+            }
+        }
+        res
+    }
+}
+
+/// Canonical uppercase HTTP method name (`"GET"`, `"POST"`, etc.).
+pub fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Patch => "PATCH"
+        .Options => "OPTIONS"
+        .Connect => "CONNECT"
+        .Trace => "TRACE"
+        .Query => "QUERY"
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Validates an inbound HTTP path slice (`req.path()`):
+/// - Must be valid UTF-8, non-empty, starting with `'/'`, and at most `edict.MAX_PATH_BYTES`.
+/// - Rejects NUL, ASCII control bytes, and backslashes.
+/// - Rejects malformed `%` escapes and percent-encoded NUL/dot/slash/backslash (`%00`, `%2e`,
+///   `%2f`, `%5c`, case-insensitive) so downstream URL decoders cannot smuggle traversal past
+///   lexical path rules.
+pub fn validate_http_path(raw: [u8]) -> str fails { PathError } {
+    let path_str: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+    let n = path_str.len()
+    if n == 0u64 || n > edict.MAX_PATH_BYTES || path_str.byte(0u64) != '/' {
+        fail .InvalidByte
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = path_str.byte(i)
+        if b == 0u8 || b < 32u8 || b == 127u8 || b == '\\' {
+            fail .InvalidByte
+        }
+        if b == '%' {
+            if i + 2u64 >= n {
+                fail .EncodedTraversal
+            }
+            let .Some(hi) = hex_val(path_str.byte(i + 1u64)) else { fail .EncodedTraversal }
+            let .Some(lo) = hex_val(path_str.byte(i + 2u64)) else { fail .EncodedTraversal }
+            let decoded: u8 = (hi * 16u8) + lo
+            if decoded == 0u8 || decoded < 32u8 || decoded == 127u8 || decoded == '.' || decoded == '/' || decoded == '\\' {
+                fail .EncodedTraversal
+            }
+            i += 3u64
+            continue
+        }
+        i += 1u64
+    }
+    path_str
+}
+
+/// Translates an inbound `http.Request` plus authenticated `principal` into an `edict.Request`:
+/// - Validates `req.path()` fail-closed (`PathError` on invalid UTF-8 / control / encoded traversal).
+/// - Resolves the target `edict.Resource` via `ResourceResolver`.
+/// - Sets `action` to `"http:<METHOD>"` and `context["http_path"]` to the validated path.
+pub fn request_from_http(
+    move principal: edict.Principal,
+    req: http.Request,
+) -> edict.Request needs { ResourceResolver } fails { PathError } {
+    let path_str = validate_http_path(req.path())?
+    let res = ResourceResolver.resolve(req, path_str)
+    let act = "http:${method_name(req.method())}"
+    edict.Request.new(move principal, act, move res)
+        .with_context(edict.Attr.text("http_path", path_str))
+}
+
+/// Authorizes `req` for `principal` via `ResourceResolver` and `edict.Authorizer`.
+///
+/// Returns `.None` when allowed, or `.Some(403 JSON Response)` when denied (including invalid
+/// UTF-8 or encoded-traversal HTTP paths).
+pub fn enforce_request(
+    move principal: edict.Principal,
+    req: http.Request,
+) -> Option<http.Response> needs { ResourceResolver, edict.Authorizer } {
+    let auth_req = try {
+        request_from_http(move principal, req)?
+    } catch {
+        PathError.InvalidUtf8 | PathError.InvalidByte | PathError.EncodedTraversal => {
+            return .Some(http.Response.error_json(403u16, "forbidden", "denied: invalid request path"))
+        }
+    }
+    let d = edict.check(auth_req)
+    if d.is_allowed() {
+        .None
+    } else {
+        .Some(http.Response.error_json(403u16, "forbidden", d.reason))
+    }
+}
+
+/// Wrapping `http.App` middleware layer enforcing fail-closed authentication and authorization:
+///
+/// 1. Resolves the caller via `PrincipalResolver.resolve(req)`. Missing principal -> `401` JSON.
+/// 2. Validates the path, resolves the target `edict.Resource` via `ResourceResolver`, and
+///    evaluates `edict.Authorizer`. Invalid path or denial -> `403` JSON.
+/// 3. Delegates to inner `http.App.handle(mut req)` only when explicitly allowed.
+pub layer Guard: http.App needs { http.App, PrincipalResolver, ResourceResolver, edict.Authorizer } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let .Some(principal) = PrincipalResolver.resolve(req) else {
+            return http.Response.error_json(401u16, "unauthorized", "authentication required")
+        }
+        if enforce_request(move principal, req) is .Some(denied_resp) {
+            return denied_resp
+        }
+        http.App.handle(mut req)
+    }
+}

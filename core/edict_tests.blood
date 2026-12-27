@@ -1,0 +1,269 @@
+/// Unit tests for `edict` core engine, lexical path guard, `Authorizer` service, and linter.
+namespace edict
+
+priv fn saas_policy() -> PolicySet {
+    PolicySet.new()
+        .with_role_parent("admin", "editor")
+        .with_role_parent("editor", "viewer")
+        .with_rule(
+            Rule.permit("viewer_read_invoice")
+                .for_role("viewer")
+                .on_action(.Exact("invoice:read"))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(.SameTenant)
+        )
+        .with_rule(
+            Rule.permit("editor_write_invoice")
+                .for_role("editor")
+                .on_action(.OneOf(["invoice:create", "invoice:update"]))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(.SameTenant)
+        )
+        .with_rule(
+            Rule.permit("owner_delete_draft")
+                .on_action(.Exact("invoice:delete"))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(Condition.all([
+                    .SameTenant,
+                    .IsOwner,
+                    .AttrEq { target: .Resource, key: "status", value: .Str("draft") },
+                ]))
+        )
+        .with_rule(
+            Rule.forbid("forbid_locked_mutation")
+                .on_action(.OneOf(["invoice:update", "invoice:delete"]))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(.AttrEq { target: .Resource, key: "locked", value: .Bool(true) })
+        )
+        .with_rule(
+            Rule.forbid("forbid_suspended_users")
+                .when(.AttrEq { target: .Principal, key: "suspended", value: .Bool(true) })
+        )
+}
+
+test "default deny on empty policy" {
+    let p = PolicySet.new()
+    let req = Request.new(
+        Principal.new("User", "alice").with_role("admin"),
+        "invoice:read",
+        Resource.new("Invoice", "inv_1"),
+    )
+    let d = evaluate(p, req)
+    assert d.is_denied()
+    assert d.deny_kind == .Some(.DefaultDeny)
+}
+
+test "transitive role inheritance and tenant isolation" {
+    let p = saas_policy()
+    let admin = Principal.new("User", "alice").with_role("admin").with_tenant("acme")
+    let own_inv = Resource.new("Invoice", "inv_1").with_tenant("acme")
+    let other_inv = Resource.new("Invoice", "inv_2").with_tenant("beta")
+
+    let d1 = evaluate(p, Request.new(admin.clone(), "invoice:read", own_inv))
+    assert d1.is_allowed()
+    assert d1.permitted_by == ["viewer_read_invoice"]
+
+    let d2 = evaluate(p, Request.new(admin, "invoice:read", other_inv))
+    assert d2.is_denied()
+    assert d2.deny_kind == .Some(.DefaultDeny)
+}
+
+test "forbid overrides permit even for owner and admin" {
+    let p = saas_policy()
+    let alice = Principal.new("User", "alice").with_role("admin").with_tenant("acme")
+    let locked_draft = Resource.new("Invoice", "inv_9")
+        .with_tenant("acme")
+        .with_owner(Entity.new("User", "alice"))
+        .with_attr(Attr.text("status", "draft"))
+        .with_attr(Attr.flag("locked", true))
+
+    let d = evaluate(p, Request.new(alice, "invoice:delete", locked_draft))
+    assert d.is_denied()
+    assert d.deny_kind == .Some(.ExplicitForbid)
+    assert d.permitted_by == ["owner_delete_draft"]
+    assert d.forbidden_by == ["forbid_locked_mutation"]
+}
+
+test "suspended user blocked globally without leaking attribute values in reason" {
+    let p = saas_policy()
+    let bob = Principal.new("User", "bob")
+        .with_role("viewer")
+        .with_tenant("acme")
+        .with_attr(Attr.flag("suspended", true))
+        .with_attr(Attr.text("api_secret", "sk-live-super-secret"))
+    let inv = Resource.new("Invoice", "inv_1").with_tenant("acme")
+
+    let d = evaluate(p, Request.new(bob, "invoice:read", inv))
+    assert d.is_denied()
+    assert d.forbidden_by == ["forbid_suspended_users"]
+    assert !d.reason.contains("sk-live-super-secret")
+}
+
+test "role graph cycle terminates safely and reports in linter" {
+    let p = PolicySet.new()
+        .with_role_parent("a", "b")
+        .with_role_parent("b", "a")
+        .with_rule(Rule.permit("r1").for_role("c").on_action(.Exact("read")))
+
+    let u = Principal.new("User", "u1").with_role("a")
+    let d = evaluate(p, Request.new(u, "read", Resource.new("Doc", "1")))
+    assert d.is_denied()
+
+    let report = analyze(p)
+    assert report.has_kind(.RoleCycle)
+}
+
+test "condition depth limit fails closed" {
+    let deep: Condition = .Always
+    for _ in 0u64..8u64 {
+        deep = Condition.all([deep])
+    }
+    let p = PolicySet.new()
+        .with_max_condition_depth(4u64)
+        .with_rule(Rule.permit("deep_rule").when(deep))
+
+    let d = evaluate(p, Request.new(Principal.new("User", "a"), "read", Resource.new("Doc", "1")))
+    assert d.is_denied()
+    assert d.deny_kind == .Some(.LimitExceeded)
+}
+
+test "path guard blocks traversal, backslashes, NUL bytes, and sibling prefix spoofing" {
+    assert is_path_under("/workspace/src/main.blood", "/workspace")
+    assert is_path_under("/workspace/a/../b.txt", "/workspace")
+    assert is_path_under("/workspace", "/workspace")
+
+    assert !is_path_under("/workspace-evil/secret.txt", "/workspace")
+    assert !is_path_under("/workspace/../etc/passwd", "/workspace")
+    assert !is_path_under("/../etc/passwd", "/workspace")
+    assert !is_path_under("relative/path.txt", "/workspace")
+    assert !is_path_under("/workspace\\..\\etc\\passwd", "/workspace")
+    assert !is_path_under("", "/workspace")
+}
+
+test "service Authorizer supports Static, DenyAll, and AllowAll layers" {
+    let p = saas_policy()
+    let admin = Principal.new("User", "alice").with_role("admin").with_tenant("acme")
+    let inv = Resource.new("Invoice", "inv_1").with_tenant("acme")
+
+    provide { Authorizer.Static(p) } {
+        let d = check(Request.new(admin.clone(), "invoice:read", inv.clone()))
+        assert d.is_allowed()
+        enforce(Request.new(admin.clone(), "invoice:read", inv.clone()))?
+    }
+
+    provide { Authorizer.DenyAll } {
+        let res = try enforce(Request.new(admin.clone(), "invoice:read", inv.clone()))
+        assert res.is_err()
+    }
+
+    provide { Authorizer.AllowAll } {
+        enforce(Request.new(Principal.new("Guest", "g"), "anything", Resource.new("Secret", "s")))?
+    }
+}
+
+test "static analyzer catches duplicate IDs, overbroad permits, vacuous matchers, and shadowing" {
+    let p = PolicySet.new()
+        .with_rule(Rule.permit("dup").on_action(.Exact("a")))
+        .with_rule(Rule.permit("dup").on_action(.Exact("b")))
+        .with_rule(Rule.permit("wild"))
+        .with_rule(Rule.permit("empty_one_of").on_action(.OneOf([])))
+        .with_rule(Rule.forbid("block_delete").on_action(.Exact("delete")).on_resource_kind(.Exact("Doc")))
+        .with_rule(Rule.permit("shadowed_delete").for_role("editor").on_action(.Exact("delete")).on_resource_kind(.Exact("Doc")))
+
+    let report = analyze(p)
+    assert !report.is_clean()
+    assert report.has_kind(.DuplicateRuleId)
+    assert report.has_kind(.OverbroadPermit)
+    assert report.has_kind(.VacuousMatcher)
+    assert report.has_kind(.ShadowedPermit)
+}
+
+test "clean policy passes static analyzer with zero findings" {
+    let report = analyze(saas_policy())
+    assert report.is_clean()
+}
+
+test "PolicySet and Decision round-trip through std.json" {
+    let original = saas_policy()
+    let encoded = std.json.encode<PolicySet>(original)
+    let decoded = std.json.decode<PolicySet>(encoded)?
+    assert decoded == original
+
+    let req = Request.new(
+        Principal.new("User", "alice").with_role("admin").with_tenant("acme"),
+        "invoice:read",
+        Resource.new("Invoice", "inv_1").with_tenant("acme"),
+    )
+    let d1 = evaluate(original, req)
+    let d2 = evaluate(decoded, req)
+    assert d1 == d2
+}
+
+test "numeric, membership, prefix, and negated conditions evaluate fail-closed" {
+    let p = PolicySet.new()
+        .with_rule(
+            Rule.permit("budget_approved_transfer")
+                .on_action(.Prefix("transfer:"))
+                .on_resource_kind(.Exact("Account"))
+                .when(Condition.all([
+                    .AttrIntLte { target: .Context, key: "amount_cents", max: 10000i64 },
+                    .AttrIntGte { target: .Context, key: "amount_cents", min: 1i64 },
+                    .AttrIn { target: .Principal, key: "region", values: ["eu", "tr"] },
+                    Condition.not(.AttrEq { target: .Resource, key: "frozen", value: .Bool(true) }),
+                ]))
+        )
+
+    let ok_user = Principal.new("User", "u1").with_attr(Attr.text("region", "tr"))
+    let ok_acc = Resource.new("Account", "acc_1").with_attr(Attr.flag("frozen", false))
+    let ok_req = Request.new(ok_user.clone(), "transfer:sepa", ok_acc.clone())
+        .with_context(Attr.int("amount_cents", 5000i64))
+    assert evaluate(p, ok_req).is_allowed()
+
+    let over_req = Request.new(ok_user.clone(), "transfer:sepa", ok_acc)
+        .with_context(Attr.int("amount_cents", 50000i64))
+    assert evaluate(p, over_req).is_denied()
+
+    let frozen_acc = Resource.new("Account", "acc_2").with_attr(Attr.flag("frozen", true))
+    let frozen_req = Request.new(ok_user, "transfer:sepa", frozen_acc)
+        .with_context(Attr.int("amount_cents", 500i64))
+    assert evaluate(p, frozen_req).is_denied()
+}
+
+test "MAX_ATTRS overflow fails closed even when forbid attribute is beyond index 128" {
+    let p = saas_policy()
+    let bob = Principal.new("User", "bob").with_role("admin").with_tenant("acme")
+    for i in 0u64..128u64 {
+        bob = bob.with_attr(Attr.text("k_${i}", "v"))
+    }
+    bob = bob.with_attr(Attr.flag("suspended", true))
+    let inv = Resource.new("Invoice", "inv_1").with_tenant("acme")
+
+    let d = evaluate(p, Request.new(bob, "invoice:read", inv))
+    assert d.is_denied()
+    assert d.deny_kind == .Some(.LimitExceeded)
+}
+
+test "short-circuit Any cannot hide condition depth limit violation" {
+    let deep: Condition = .Always
+    for _ in 0u64..6u64 {
+        deep = Condition.all([deep])
+    }
+    let p = PolicySet.new()
+        .with_max_condition_depth(3u64)
+        .with_rule(Rule.permit("short_circuit_deep").when(Condition.any([.Always, deep])))
+
+    let d = evaluate(p, Request.new(Principal.new("User", "a"), "read", Resource.new("Doc", "1")))
+    assert d.is_denied()
+    assert d.deny_kind == .Some(.LimitExceeded)
+}
+
+test "static analyzer catches transitive role shadowing" {
+    let p = PolicySet.new()
+        .with_role_parent("admin", "editor")
+        .with_role_parent("editor", "viewer")
+        .with_rule(Rule.forbid("forbid_viewer_delete").for_role("viewer").on_action(.Exact("delete")))
+        .with_rule(Rule.permit("permit_admin_delete").for_role("admin").on_action(.Exact("delete")))
+
+    let report = analyze(p)
+    assert report.has_kind(.ShadowedPermit)
+}

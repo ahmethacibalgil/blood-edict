@@ -1,0 +1,244 @@
+/// Finite verification universe and declarative policy security invariants for `edict.verify`.
+namespace edict.verify
+
+/// Finite domain of principals, actions, resources, and request contexts explored exhaustively
+/// by `prove_invariants` and `try_explore_policy`.
+@derive(Eq, Show)
+pub struct Universe {
+    pub principals: Vec<edict.Principal> = []
+    pub actions: Vec<str> = []
+    pub resources: Vec<edict.Resource> = []
+    pub contexts: Vec<Vec<edict.Attr>> = []
+}
+
+/// Creates an empty `Universe`.
+pub fn Universe.new() -> Universe {
+    Universe {}
+}
+
+/// Appends one principal to `u`.
+pub fn Universe.with_principal(move u: Universe, move p: edict.Principal) -> Universe {
+    let principals = u.principals
+    principals.push(move p)
+    Universe { principals, ..u }
+}
+
+/// Appends multiple principals to `u`.
+pub fn Universe.with_principals(move u: Universe, extra: [edict.Principal]) -> Universe {
+    let principals = u.principals
+    for p in extra {
+        principals.push(p.clone())
+    }
+    Universe { principals, ..u }
+}
+
+/// Appends one action to `u`.
+pub fn Universe.with_action(move u: Universe, action: str) -> Universe {
+    let actions = u.actions
+    actions.push(action.clone())
+    Universe { actions, ..u }
+}
+
+/// Appends multiple actions to `u`.
+pub fn Universe.with_actions(move u: Universe, extra: [str]) -> Universe {
+    let actions = u.actions
+    for a in extra {
+        actions.push(a.clone())
+    }
+    Universe { actions, ..u }
+}
+
+/// Appends one resource to `u`.
+pub fn Universe.with_resource(move u: Universe, move r: edict.Resource) -> Universe {
+    let resources = u.resources
+    resources.push(move r)
+    Universe { resources, ..u }
+}
+
+/// Appends multiple resources to `u`.
+pub fn Universe.with_resources(move u: Universe, extra: [edict.Resource]) -> Universe {
+    let resources = u.resources
+    for r in extra {
+        resources.push(r.clone())
+    }
+    Universe { resources, ..u }
+}
+
+/// Appends one context attribute bag to `u`.
+///
+/// When no contexts are added, verification evaluates one empty context (`[]`).
+pub fn Universe.with_context(move u: Universe, move ctx: Vec<edict.Attr>) -> Universe {
+    let contexts = u.contexts
+    contexts.push(move ctx)
+    Universe { contexts, ..u }
+}
+
+/// Returns the effective context count (always at least `1` when other dimensions are non-empty).
+pub fn Universe.context_count(u: Universe) -> u64 {
+    if u.contexts.is_empty() { 1u64 } else { u.contexts.len() }
+}
+
+/// Total number of concrete `(principal, action, resource, context)` combinations in `u`.
+pub fn Universe.size(u: Universe) -> u64 {
+    u.principals.len()
+        .saturating_mul(u.actions.len())
+        .saturating_mul(u.resources.len())
+        .saturating_mul(u.context_count())
+}
+
+/// Reconstructs the concrete `edict.Request` at `(p_idx, a_idx, r_idx, c_idx)`.
+pub fn Universe.request_at(u: Universe, p_idx: u64, a_idx: u64, r_idx: u64, c_idx: u64) -> Option<edict.Request> {
+    if p_idx >= u.principals.len() || a_idx >= u.actions.len() || r_idx >= u.resources.len() {
+        return .None
+    }
+    let ctx: Vec<edict.Attr> = if u.contexts.is_empty() {
+        if c_idx != 0u64 { return .None }
+        []
+    } else {
+        if c_idx >= u.contexts.len() { return .None }
+        u.contexts[c_idx].clone()
+    }
+    .Some(edict.Request {
+        principal: u.principals[p_idx].clone(),
+        action: u.actions[a_idx].clone(),
+        resource: u.resources[r_idx].clone(),
+        context: ctx,
+    })
+}
+
+/// Declarative security property checked over every request in a `Universe`.
+@derive(Eq, Show)
+pub enum PolicyInvariant {
+    /// No principal with `tenant = T1` may be allowed on a resource with `tenant = T2` (`T1 != T2`),
+    /// nor may an unscoped/empty-tenant principal access a tenant-scoped resource (or vice versa).
+    CrossTenantIsolation {
+        action: edict.Matcher = .Any
+        resource_kind: edict.Matcher = .Any
+    }
+    /// No principal holding `role` (directly or transitively) may be allowed on matching requests.
+    /// Ideal for quarantine or low-trust roles that higher roles do not inherit (e.g. `"guest"`).
+    RoleNeverAllowed {
+        role: str
+        action: edict.Matcher
+        resource_kind: edict.Matcher = .Any
+    }
+    /// No principal holding `role` may be allowed unless they also hold `unless_role`
+    /// (directly or transitively). Useful when higher roles inherit lower ones (e.g. `admin -> viewer`).
+    RoleUnlessNeverAllowed {
+        role: str
+        unless_role: str
+        action: edict.Matcher
+        resource_kind: edict.Matcher = .Any
+    }
+    /// No matching principal ID may ever be allowed on matching requests (e.g. suspended/banned).
+    PrincipalNeverAllowed {
+        principal_id: edict.Matcher
+        action: edict.Matcher = .Any
+        resource_kind: edict.Matcher = .Any
+    }
+    /// Whenever any `Forbid` rule matches, the outcome must be `Deny`.
+    ForbidAlwaysWins
+    /// Any request carrying a path attribute outside `allowed_root` must be denied.
+    NoPathEscape {
+        action: edict.Matcher = .Any
+        attr_target: edict.AttrTarget = .Context
+        attr_key: str
+        allowed_root: str
+    }
+    /// Positive liveness/sanity invariant: matching requests MUST be allowed (catches accidental lockout).
+    MustAllow {
+        principal_id: edict.Matcher
+        action: edict.Matcher
+        resource_id: edict.Matcher = .Any
+    }
+}
+
+/// Stable short name identifying an invariant in `verify.FailureId` and violation reports.
+pub fn PolicyInvariant.label(inv: PolicyInvariant) -> str {
+    match inv {
+        .CrossTenantIsolation { .. } => "cross_tenant_isolation"
+        .RoleNeverAllowed { role, .. } => "role_never_allowed:${role}"
+        .RoleUnlessNeverAllowed { role, unless_role, .. } => "role_unless_never_allowed:${role}:${unless_role}"
+        .PrincipalNeverAllowed { .. } => "principal_never_allowed"
+        .ForbidAlwaysWins => "forbid_always_wins"
+        .NoPathEscape { attr_key, .. } => "no_path_escape:${attr_key}"
+        .MustAllow { .. } => "must_allow"
+    }
+}
+
+/// Evaluates whether `(req, decision)` satisfies `inv` under `policy`.
+pub fn PolicyInvariant.holds(inv: PolicyInvariant, policy: edict.PolicySet, req: edict.Request, d: edict.Decision) -> bool {
+    match inv {
+        .CrossTenantIsolation { action, resource_kind } => {
+            if !action.matches(req.action) || !resource_kind.matches(req.resource.entity.kind) {
+                return true
+            }
+            match (req.principal.tenant, req.resource.tenant) {
+                (.Some(pt), .Some(rt)) => {
+                    if pt.len() == 0u64 || rt.len() == 0u64 || pt != rt { d.is_denied() } else { true }
+                }
+                (.None, .Some(_)) | (.Some(_), .None) => d.is_denied()
+                (.None, .None) => true
+            }
+        }
+        .RoleNeverAllowed { role, action, resource_kind } => {
+            if !action.matches(req.action) || !resource_kind.matches(req.resource.entity.kind) {
+                return true
+            }
+            if edict.principal_has_role(policy.roles, req.principal, role, policy.max_role_depth) {
+                d.is_denied()
+            } else {
+                true
+            }
+        }
+        .RoleUnlessNeverAllowed { role, unless_role, action, resource_kind } => {
+            if !action.matches(req.action) || !resource_kind.matches(req.resource.entity.kind) {
+                return true
+            }
+            let has_role = edict.principal_has_role(policy.roles, req.principal, role, policy.max_role_depth)
+            let has_override = edict.principal_has_role(policy.roles, req.principal, unless_role, policy.max_role_depth)
+            if has_role && !has_override {
+                d.is_denied()
+            } else {
+                true
+            }
+        }
+        .PrincipalNeverAllowed { principal_id, action, resource_kind } => {
+            if !principal_id.matches(req.principal.entity.id)
+                || !action.matches(req.action)
+                || !resource_kind.matches(req.resource.entity.kind)
+            {
+                return true
+            }
+            d.is_denied()
+        }
+        .ForbidAlwaysWins => {
+            if !d.forbidden_by.is_empty() { d.is_denied() } else { true }
+        }
+        .NoPathEscape { action, attr_target, attr_key, allowed_root } => {
+            if !action.matches(req.action) {
+                return true
+            }
+            let bag: Vec<edict.Attr> = match attr_target {
+                .Principal => req.principal.attrs.clone()
+                .Resource => req.resource.attrs.clone()
+                .Context => req.context.clone()
+            }
+            match edict.find_attr(bag.view_of(), attr_key) {
+                .Some(.Str(path)) => {
+                    if !edict.is_path_under(path, allowed_root) { d.is_denied() } else { true }
+                }
+                _ => true
+            }
+        }
+        .MustAllow { principal_id, action, resource_id } => {
+            if !principal_id.matches(req.principal.entity.id)
+                || !action.matches(req.action)
+                || !resource_id.matches(req.resource.entity.id)
+            {
+                return true
+            }
+            d.is_allowed()
+        }
+    }
+}

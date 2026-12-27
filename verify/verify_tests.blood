@@ -1,0 +1,246 @@
+/// Verification tests: exhaustive `pkg/verify` proofs, counterexample extraction, fail-first
+/// mutation gates (`verify.breaks`), and property-based algebra fuzzing.
+namespace edict.verify
+
+priv fn production_saas_policy() -> edict.PolicySet {
+    edict.PolicySet.new()
+        .with_role_parent("admin", "editor")
+        .with_role_parent("editor", "viewer")
+        .with_rule(
+            edict.Rule.permit("viewer_read")
+                .for_role("viewer")
+                .on_action(.Exact("invoice:read"))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(.SameTenant)
+        )
+        .with_rule(
+            edict.Rule.permit("editor_write")
+                .for_role("editor")
+                .on_action(.OneOf(["invoice:create", "invoice:update"]))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(.SameTenant)
+        )
+        .with_rule(
+            edict.Rule.permit("admin_delete")
+                .for_role("admin")
+                .on_action(.Exact("invoice:delete"))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(.SameTenant)
+        )
+        .with_rule(
+            edict.Rule.forbid("forbid_suspended")
+                .when(.AttrEq { target: .Principal, key: "suspended", value: .Bool(true) })
+        )
+}
+
+priv fn saas_universe() -> Universe {
+    Universe.new()
+        .with_principals([
+            edict.Principal.new("User", "alice_acme").with_role("admin").with_tenant("acme"),
+            edict.Principal.new("User", "bob_acme").with_role("editor").with_tenant("acme"),
+            edict.Principal.new("User", "carol_acme").with_role("viewer").with_tenant("acme"),
+            edict.Principal.new("User", "dave_suspended").with_role("admin").with_tenant("acme").with_attr(edict.Attr.flag("suspended", true)),
+            edict.Principal.new("User", "eve_beta").with_role("admin").with_tenant("beta"),
+            edict.Principal.new("User", "anon").with_role("guest"),
+        ])
+        .with_actions(["invoice:read", "invoice:create", "invoice:update", "invoice:delete"])
+        .with_resources([
+            edict.Resource.new("Invoice", "inv_acme_1").with_tenant("acme"),
+            edict.Resource.new("Invoice", "inv_beta_1").with_tenant("beta"),
+            edict.Resource.new("Invoice", "inv_orphan"),
+        ])
+}
+
+priv fn saas_invariants() -> Vec<PolicyInvariant> {
+    [
+        .CrossTenantIsolation { action: .Any, resource_kind: .Exact("Invoice") },
+        .RoleNeverAllowed { role: "guest", action: .Any, resource_kind: .Exact("Invoice") },
+        .RoleUnlessNeverAllowed {
+            role: "viewer",
+            unless_role: "admin",
+            action: .Exact("invoice:delete"),
+            resource_kind: .Exact("Invoice"),
+        },
+        .PrincipalNeverAllowed { principal_id: .Exact("dave_suspended"), action: .Any, resource_kind: .Any },
+        .ForbidAlwaysWins,
+        .MustAllow {
+            principal_id: .Exact("alice_acme"),
+            action: .Exact("invoice:delete"),
+            resource_id: .Exact("inv_acme_1"),
+        },
+    ]
+}
+
+test "exhaustive BFS proves multi-tenant SaaS policy invariants" {
+    let summary = prove_invariants(production_saas_policy(), saas_universe(), saas_invariants())
+    assert summary.proved
+    assert !summary.bounded
+    assert summary.violation is .None
+    // 1 root state + 6 principals * 4 actions * 3 resources = 73 states
+    assert summary.states_checked == 73u64
+    assert summary.edges_checked == 72u64
+}
+
+test "buggy policy missing SameTenant returns concrete cross-tenant counterexample" {
+    let leaky_policy = edict.PolicySet.new()
+        .with_rule(
+            edict.Rule.permit("leaky_read")
+                .for_role("admin")
+                .on_action(.Exact("invoice:read"))
+                .on_resource_kind(.Exact("Invoice"))
+        )
+
+    let summary = prove_invariants(
+        leaky_policy,
+        saas_universe(),
+        [.CrossTenantIsolation { action: .Any, resource_kind: .Exact("Invoice") }],
+    )
+    assert !summary.proved
+    assert summary.violation is .Some(_)
+    if summary.violation is .Some(v) {
+        assert v.decision.is_allowed()
+        assert v.request.principal.tenant != v.request.resource.tenant
+    }
+}
+
+test "fail-first mutation gate proves planted policy regressions are caught" {
+    // Mutant 1: drops SameTenant from admin_delete (cross-tenant deletion vulnerability!)
+    let mutant_cross_tenant = edict.PolicySet.new()
+        .with_role_parent("admin", "editor")
+        .with_role_parent("editor", "viewer")
+        .with_rule(
+            edict.Rule.permit("admin_delete_no_tenant")
+                .for_role("admin")
+                .on_action(.Exact("invoice:delete"))
+                .on_resource_kind(.Exact("Invoice"))
+        )
+        .with_rule(
+            edict.Rule.forbid("forbid_suspended")
+                .when(.AttrEq { target: .Principal, key: "suspended", value: .Bool(true) })
+        )
+
+    // Mutant 2: drops ONLY forbid_suspended rule (suspended admin regains access!)
+    let mutant_no_forbid = edict.PolicySet.new()
+        .with_role_parent("admin", "editor")
+        .with_role_parent("editor", "viewer")
+        .with_rule(
+            edict.Rule.permit("viewer_read")
+                .for_role("viewer")
+                .on_action(.Exact("invoice:read"))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(.SameTenant)
+        )
+        .with_rule(
+            edict.Rule.permit("admin_delete")
+                .for_role("admin")
+                .on_action(.Exact("invoice:delete"))
+                .on_resource_kind(.Exact("Invoice"))
+                .when(.SameTenant)
+        )
+
+    let p1 = try_explore_policy(mutant_cross_tenant, saas_universe(), saas_invariants())
+    let p2 = try_explore_policy(mutant_no_forbid, saas_universe(), saas_invariants())
+
+    verify.assert_all_break([
+        verify.breaks("drop_same_tenant", p1, op: .Some("policy"), kind: .Some(.Custom("cross_tenant_isolation"))),
+        verify.breaks("drop_forbid_suspended", p2, op: .Some("policy"), kind: .Some(.Custom("principal_never_allowed"))),
+    ])
+}
+
+test "exhaustive BFS proves lexical workspace path containment blocks escapes" {
+    let policy = edict.PolicySet.new()
+        .with_rule(
+            edict.Rule.permit("agent_read_workspace")
+                .for_principal_kind(.Exact("Agent"))
+                .on_action(.Exact("mcp:tool:fs.read"))
+                .when(.AttrPathUnder { target: .Context, key: "path", root: "/workspace" })
+        )
+
+    let u = Universe.new()
+        .with_principal(edict.Principal.new("Agent", "coder"))
+        .with_action("mcp:tool:fs.read")
+        .with_resource(edict.Resource.new("McpTool", "fs.read"))
+        .with_context([edict.Attr.text("path", "/workspace/src/main.blood")])
+        .with_context([edict.Attr.text("path", "/workspace/a/../b.blood")])
+        .with_context([edict.Attr.text("path", "/workspace-evil/secret.txt")])
+        .with_context([edict.Attr.text("path", "/workspace/../etc/passwd")])
+        .with_context([edict.Attr.text("path", "/etc/passwd")])
+        .with_context([edict.Attr.text("path", "relative/secret.txt")])
+        .with_context([edict.Attr.text("path", "/workspace\\..\\etc\\passwd")])
+
+    let summary = prove_invariants(
+        policy,
+        u,
+        [
+            .NoPathEscape {
+                action: .Exact("mcp:tool:fs.read"),
+                attr_target: .Context,
+                attr_key: "path",
+                allowed_root: "/workspace",
+            },
+            .ForbidAlwaysWins,
+        ],
+    )
+    assert summary.proved
+    assert summary.states_checked == 8u64
+}
+
+test "property-based fuzzing certifies policy algebra laws over 200 trials" {
+    let proof = check_policy_algebra(production_saas_policy(), 42u64, 200u64)
+    assert proof is .Sampled { accepted: 200u64, .. }
+}
+
+test "CrossTenantIsolation catches unscoped principal accessing tenant-scoped resource" {
+    let leaky = edict.PolicySet.new()
+        .with_rule(
+            edict.Rule.permit("allow_anon_read")
+                .for_role("guest")
+                .on_action(.Exact("invoice:read"))
+                .on_resource_kind(.Exact("Invoice"))
+        )
+    let u = Universe.new()
+        .with_principal(edict.Principal.new("User", "anon").with_role("guest"))
+        .with_action("invoice:read")
+        .with_resource(edict.Resource.new("Invoice", "inv_acme_1").with_tenant("acme"))
+
+    let summary = prove_invariants(
+        leaky,
+        u,
+        [.CrossTenantIsolation { action: .Any, resource_kind: .Exact("Invoice") }],
+    )
+    assert !summary.proved
+    assert summary.violation is .Some(_)
+}
+
+test "domain-agnostic algebra fuzzer works on arbitrary custom domains and universes" {
+    let clinical_policy = edict.PolicySet.new()
+        .with_role_parent("attending", "resident")
+        .with_rule(
+            edict.Rule.permit("doctor_read_chart")
+                .for_principal_kind(.Exact("Clinician"))
+                .for_role("resident")
+                .on_action(.Exact("chart:read"))
+                .on_resource_kind(.Exact("PatientChart"))
+                .when(.AttrEq { target: .Principal, key: "department", value: .Str("cardiology") })
+        )
+        .with_rule(
+            edict.Rule.forbid("forbid_archived_chart")
+                .on_action(.Exact("chart:delete"))
+                .on_resource_kind(.Exact("PatientChart"))
+        )
+
+    let p1 = check_policy_algebra(clinical_policy, 7u64, 200u64)
+    assert p1 is .Sampled { accepted: 200u64, .. }
+
+    let u = Universe.new()
+        .with_principal(
+            edict.Principal.new("Clinician", "dr_ada")
+                .with_role("attending")
+                .with_attr(edict.Attr.text("department", "cardiology"))
+        )
+        .with_action("chart:read")
+        .with_action("chart:delete")
+        .with_resource(edict.Resource.new("PatientChart", "chart_99"))
+    let p2 = check_policy_algebra_in(clinical_policy, u, 9u64, 100u64)
+    assert p2 is .Sampled { accepted: 100u64, .. }
+}

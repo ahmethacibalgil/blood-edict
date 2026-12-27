@@ -1,0 +1,352 @@
+/// Fail-closed policy evaluator (`evaluate`, `require`) and explainable `Decision` audit type.
+namespace edict
+
+/// Binary authorization outcome.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Outcome {
+    Allow
+    Deny
+}
+
+/// Machine-readable classification of why a request was denied.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DenyKind {
+    DefaultDeny
+    ExplicitForbid
+    LimitExceeded
+    InvalidInput
+}
+
+/// Complete explainable authorization decision.
+///
+/// `reason` contains only rule IDs and decision classes; attribute values are never interpolated
+/// into `reason` so audit logs cannot leak secrets or PII.
+@derive(Eq, Show, std.Json)
+pub struct Decision {
+    pub outcome: Outcome
+    pub deny_kind: Option<DenyKind> = .None
+    pub permitted_by: Vec<str> = []
+    pub forbidden_by: Vec<str> = []
+    pub reason: str = ""
+}
+
+/// Reports whether `d` allowed the request.
+pub fn Decision.is_allowed(d: Decision) -> bool {
+    d.outcome is .Allow
+}
+
+/// Reports whether `d` denied the request.
+pub fn Decision.is_denied(d: Decision) -> bool {
+    d.outcome is .Deny
+}
+
+/// Typed recoverable error raised by `require` / `enforce`.
+@derive(Eq, Show)
+pub struct Denied {
+    pub kind: DenyKind
+    pub forbidden_by: Vec<str>
+    pub reason: str
+}
+
+/// Internal evaluation state returned by condition/role checks so limit hits fail closed.
+@derive(Copy, Eq)
+priv enum EvalResult {
+    Matched
+    NotMatched
+    LimitExceeded
+}
+
+/// Reports whether `principal` holds `target_role`, directly or via `roles` inheritance within
+/// `max_depth` hops (cycle-safe via bounded BFS).
+pub fn principal_has_role(roles: RoleGraph, principal: Principal, target_role: str, max_depth: u64) -> bool {
+    match check_role_bounded(roles, principal, target_role, max_depth) {
+        .Matched => true
+        .NotMatched => false
+        .LimitExceeded => false
+    }
+}
+
+priv fn check_role_bounded(roles: RoleGraph, principal: Principal, target_role: str, max_depth: u64) -> EvalResult {
+    if target_role.len() == 0u64 {
+        return .NotMatched
+    }
+    let frontier: Vec<str> = []
+    let visited: Vec<str> = []
+    for r in principal.roles {
+        if r == target_role {
+            return .Matched
+        }
+        if !visited.contains(r) {
+            visited.push(r.clone())
+            frontier.push(r.clone())
+        }
+    }
+
+    let depth: u64 = 0u64
+    while !frontier.is_empty() {
+        if depth >= max_depth {
+            // Check whether any remaining frontier role actually has outgoing edges.
+            for cur in frontier {
+                let parents = roles.direct_parents(cur)
+                if !parents.is_empty() {
+                    return .LimitExceeded
+                }
+            }
+            return .NotMatched
+        }
+        let next_frontier: Vec<str> = []
+        for cur in frontier {
+            let parents = roles.direct_parents(cur)
+            for p in parents {
+                if p == target_role {
+                    return .Matched
+                }
+                if !visited.contains(p) {
+                    visited.push(p.clone())
+                    next_frontier.push(p.clone())
+                }
+            }
+        }
+        frontier = next_frontier
+        depth += 1u64
+    }
+    .NotMatched
+}
+
+priv fn target_attrs(req: Request, target: AttrTarget) -> Vec<Attr> {
+    match target {
+        .Principal => req.principal.attrs.clone()
+        .Resource => req.resource.attrs.clone()
+        .Context => req.context.clone()
+    }
+}
+
+priv fn exceeds_condition_depth(cond: Condition, max_depth: u64, depth: u64) -> bool {
+    if depth > max_depth {
+        return true
+    }
+    match cond {
+        .All(items) | .Any(items) | .NoneOf(items) => {
+            for item in items {
+                if exceeds_condition_depth(item, max_depth, depth + 1u64) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn eval_condition(policy: PolicySet, req: Request, cond: Condition, depth: u64) -> EvalResult {
+    if depth > policy.max_condition_depth {
+        return .LimitExceeded
+    }
+    match cond {
+        .Always => .Matched
+        .SameTenant => {
+            match (req.principal.tenant, req.resource.tenant) {
+                (.Some(pt), .Some(rt)) => {
+                    if pt.len() > 0u64 && pt == rt { .Matched } else { .NotMatched }
+                }
+                _ => .NotMatched
+            }
+        }
+        .IsOwner => {
+            match req.resource.owner {
+                .Some(owner) => if owner == req.principal.entity { .Matched } else { .NotMatched }
+                .None => .NotMatched
+            }
+        }
+        .HasRole(role_name) => {
+            check_role_bounded(policy.roles, req.principal, role_name, policy.max_role_depth)
+        }
+        .AttrEq { target, key, value } => {
+            let bag = target_attrs(req, target)
+            if bag.len() > MAX_ATTRS { return .LimitExceeded }
+            match find_attr(bag.view_of(), key) {
+                .Some(found) => if found == value { .Matched } else { .NotMatched }
+                .None => .NotMatched
+            }
+        }
+        .AttrIn { target, key, values } => {
+            let bag = target_attrs(req, target)
+            if bag.len() > MAX_ATTRS { return .LimitExceeded }
+            match find_attr(bag.view_of(), key) {
+                .Some(.Str(s)) => if values.contains(s) { .Matched } else { .NotMatched }
+                _ => .NotMatched
+            }
+        }
+        .AttrIntGte { target, key, min } => {
+            let bag = target_attrs(req, target)
+            if bag.len() > MAX_ATTRS { return .LimitExceeded }
+            match find_attr(bag.view_of(), key) {
+                .Some(.Int(v)) => if v >= min { .Matched } else { .NotMatched }
+                _ => .NotMatched
+            }
+        }
+        .AttrIntLte { target, key, max } => {
+            let bag = target_attrs(req, target)
+            if bag.len() > MAX_ATTRS { return .LimitExceeded }
+            match find_attr(bag.view_of(), key) {
+                .Some(.Int(v)) => if v <= max { .Matched } else { .NotMatched }
+                _ => .NotMatched
+            }
+        }
+        .AttrPathUnder { target, key, root } => {
+            let bag = target_attrs(req, target)
+            if bag.len() > MAX_ATTRS { return .LimitExceeded }
+            match find_attr(bag.view_of(), key) {
+                .Some(.Str(path)) => if is_path_under(path, root) { .Matched } else { .NotMatched }
+                _ => .NotMatched
+            }
+        }
+        .All(items) => {
+            for item in items {
+                match eval_condition(policy, req, item, depth + 1u64) {
+                    .Matched => continue
+                    .NotMatched => return .NotMatched
+                    .LimitExceeded => return .LimitExceeded
+                }
+            }
+            .Matched
+        }
+        .Any(items) => {
+            for item in items {
+                match eval_condition(policy, req, item, depth + 1u64) {
+                    .Matched => return .Matched
+                    .NotMatched => continue
+                    .LimitExceeded => return .LimitExceeded
+                }
+            }
+            .NotMatched
+        }
+        .NoneOf(items) => {
+            for item in items {
+                match eval_condition(policy, req, item, depth + 1u64) {
+                    .Matched => return .NotMatched
+                    .NotMatched => continue
+                    .LimitExceeded => return .LimitExceeded
+                }
+            }
+            .Matched
+        }
+    }
+}
+
+priv fn rule_matches(policy: PolicySet, req: Request, rule: Rule) -> EvalResult {
+    if !rule.principal_kind.matches(req.principal.entity.kind) { return .NotMatched }
+    if !rule.principal_id.matches(req.principal.entity.id) { return .NotMatched }
+    if !rule.action.matches(req.action) { return .NotMatched }
+    if !rule.resource_kind.matches(req.resource.entity.kind) { return .NotMatched }
+    if !rule.resource_id.matches(req.resource.entity.id) { return .NotMatched }
+
+    if rule.role is .Some(required_role) {
+        match check_role_bounded(policy.roles, req.principal, required_role, policy.max_role_depth) {
+            .Matched => ()
+            .NotMatched => return .NotMatched
+            .LimitExceeded => return .LimitExceeded
+        }
+    }
+
+    eval_condition(policy, req, rule.condition, 0u64)
+}
+
+/// Evaluates `req` against `policy` using Cedar-style fail-closed semantics:
+///
+/// 1. If any attribute/role bag exceeds `MAX_ATTRS`, or any rule hits a recursion or role-depth
+///    limit, immediately returns `Deny(LimitExceeded)`.
+/// 2. If one or more `Forbid` rules match, returns `Deny(ExplicitForbid)` even if `Permit` rules match.
+/// 3. If at least one `Permit` rule matches and zero `Forbid` rules match, returns `Allow`.
+/// 4. Otherwise returns `Deny(DefaultDeny)`.
+pub fn evaluate(policy: PolicySet, req: Request) -> Decision {
+    if req.principal.attrs.len() > MAX_ATTRS
+        || req.resource.attrs.len() > MAX_ATTRS
+        || req.context.len() > MAX_ATTRS
+        || req.principal.roles.len() > MAX_ATTRS
+    {
+        return Decision {
+            outcome: .Deny,
+            deny_kind: .Some(.LimitExceeded),
+            permitted_by: [],
+            forbidden_by: [],
+            reason: "denied: evaluation limit exceeded",
+        }
+    }
+
+    let permitted_by: Vec<str> = []
+    let forbidden_by: Vec<str> = []
+
+    for rule in policy.rules {
+        if exceeds_condition_depth(rule.condition, policy.max_condition_depth, 0u64) {
+            return Decision {
+                outcome: .Deny,
+                deny_kind: .Some(.LimitExceeded),
+                permitted_by: [],
+                forbidden_by: [],
+                reason: "denied: evaluation limit exceeded",
+            }
+        }
+        match rule_matches(policy, req, rule) {
+            .LimitExceeded => {
+                return Decision {
+                    outcome: .Deny,
+                    deny_kind: .Some(.LimitExceeded),
+                    permitted_by: [],
+                    forbidden_by: [],
+                    reason: "denied: evaluation limit exceeded",
+                }
+            }
+            .Matched => {
+                match rule.effect {
+                    .Permit => permitted_by.push(rule.id.clone())
+                    .Forbid => forbidden_by.push(rule.id.clone())
+                }
+            }
+            .NotMatched => ()
+        }
+    }
+
+    if !forbidden_by.is_empty() {
+        let joined = std.text.join(forbidden_by, ", ")
+        return Decision {
+            outcome: .Deny,
+            deny_kind: .Some(.ExplicitForbid),
+            permitted_by,
+            forbidden_by,
+            reason: "denied by forbid rule(s): $joined",
+        }
+    }
+
+    if !permitted_by.is_empty() {
+        let joined = std.text.join(permitted_by, ", ")
+        return Decision {
+            outcome: .Allow,
+            deny_kind: .None,
+            permitted_by,
+            forbidden_by,
+            reason: "allowed by permit rule(s): $joined",
+        }
+    }
+
+    Decision {
+        outcome: .Deny,
+        deny_kind: .Some(.DefaultDeny),
+        permitted_by: [],
+        forbidden_by: [],
+        reason: "denied: no matching permit rule (default deny)",
+    }
+}
+
+/// Evaluates `req` against `policy` and fails with `Denied` if the outcome is `Deny`.
+pub fn require(policy: PolicySet, req: Request) -> () fails { Denied } {
+    let d = evaluate(policy, req)
+    if d.is_denied() {
+        let kind = d.deny_kind ?? .DefaultDeny
+        fail Denied {
+            kind,
+            forbidden_by: d.forbidden_by,
+            reason: d.reason,
+        }
+    }
+}

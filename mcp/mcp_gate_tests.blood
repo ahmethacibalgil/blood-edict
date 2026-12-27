@@ -1,0 +1,139 @@
+/// Unit tests for `edict.mcp` fail-closed MCP tool/resource/prompt gating.
+namespace edict.mcp
+
+priv fn make_tool_call(name: str, args_json: str) -> Option<mcp.Tool.Call> fails { mcp.Error } {
+    let cfg = mcp.Session.Config.new("test-server", "0.0.1")
+    let catalog = mcp.Catalog.new(tools: [
+        mcp.Tool.new("fs.read", "Read a file", mcp.Schema.empty_object()),
+        mcp.Tool.new("fs.list", "List a directory", mcp.Schema.empty_object()),
+        mcp.Tool.new("shell", "Run a shell command", mcp.Schema.empty_object()),
+    ])?
+    let sess = mcp.Session.new(move cfg, move catalog)?
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args_json},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    match sess.feed(std.bytes.of_str(line).view_of()) {
+        .Some(.CallTool { call }) => .Some(move call)
+        _ => .None
+    }
+}
+
+test "read_only_workspace_policy allows workspace read and blocks traversal and shell" {
+    let policy = read_only_workspace_policy("/workspace", ["fs.read", "fs.list"])
+    let agent = edict.Principal.new("Agent", "claude")
+
+    provide { edict.Authorizer.Static(policy) } {
+        let .Some(ok_call) = make_tool_call("fs.read", "{\"path\":\"/workspace/src/main.blood\"}")? else {
+            assert false
+            return
+        }
+        let g1 = gate_tool_call(agent.clone(), ok_call, ["path"])
+        assert g1 is .None
+
+        let .Some(esc_call) = make_tool_call("fs.read", "{\"path\":\"/workspace/../etc/passwd\"}")? else {
+            assert false
+            return
+        }
+        let g2 = gate_tool_call(agent.clone(), esc_call, ["path"])
+        assert g2 is .Some(_)
+        if g2 is .Some(res) {
+            assert res.is_error()
+        }
+
+        let .Some(spoof_call) = make_tool_call("fs.read", "{\"path\":\"/workspace-evil/key.pem\"}")? else {
+            assert false
+            return
+        }
+        let g3 = gate_tool_call(agent.clone(), spoof_call, ["path"])
+        assert g3 is .Some(_)
+
+        let .Some(shell_call) = make_tool_call("shell", "{\"path\":\"/workspace/run.sh\"}")? else {
+            assert false
+            return
+        }
+        let g4 = gate_tool_call(agent, shell_call, ["path"])
+        assert g4 is .Some(_)
+    }
+}
+
+test "missing required path argument fails closed" {
+    let policy = read_only_workspace_policy("/workspace", ["fs.read"])
+    let agent = edict.Principal.new("Agent", "coder")
+
+    provide { edict.Authorizer.Static(policy) } {
+        let .Some(missing) = make_tool_call("fs.read", "{}")? else {
+            assert false
+            return
+        }
+        let res = try enforce_tool_call(agent, missing, ["path"])
+        assert res.is_err()
+    }
+}
+
+test "resource read and prompt get map cleanly to edict requests" {
+    let policy = edict.PolicySet.new()
+        .with_rule(
+            edict.Rule.permit("read_docs_uri")
+                .on_action(.Exact("mcp:resource:read"))
+                .on_resource_kind(.Exact("McpResource"))
+                .on_resource_id(.Prefix("file:///workspace/docs/"))
+        )
+        .with_rule(
+            edict.Rule.permit("prompt_review")
+                .on_action(.Exact("mcp:prompt:get"))
+                .on_resource_kind(.Exact("McpPrompt"))
+                .on_resource_id(.Exact("code_review"))
+                .when(.AttrEq { target: .Context, key: "env", value: .Str("dev") })
+        )
+
+    let agent = edict.Principal.new("Agent", "reviewer")
+    let cfg = mcp.Session.Config.new("test-server", "0.0.1")
+    let catalog = mcp.Catalog.new(
+        resources: .Dynamic,
+        prompts: .Dynamic,
+    )?
+    let sess = mcp.Session.new(move cfg, move catalog)?
+
+    let res_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"file:///workspace/docs/spec.md\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    let .Some(.ReadResource { request: r_read }) = sess.feed(std.bytes.of_str(res_line).view_of()) else {
+        assert false
+        return
+    }
+    let req1 = request_from_resource_read(agent.clone(), r_read)
+    assert edict.evaluate(policy, req1).is_allowed()
+
+    let prompt_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"prompts/get\",\"params\":{\"name\":\"code_review\",\"arguments\":{\"env\":\"dev\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    let .Some(.GetPrompt { request: p_get }) = sess.feed(std.bytes.of_str(prompt_line).view_of()) else {
+        assert false
+        return
+    }
+    let req2 = request_from_prompt_get(agent, p_get)
+    assert edict.evaluate(policy, req2).is_allowed()
+}
+
+test "malformed, non-object, trailing, and duplicate-key JSON fail closed even under AllowAll" {
+    let .Some(valid_call) = make_tool_call("fs.read", "{\"path\":\"/workspace/a.txt\"}")? else {
+        assert false
+        return
+    }
+    let agent = edict.Principal.new("Agent", "coder")
+
+    let malformed = mcp.Tool.Call { arguments_raw: "{bad json", ..valid_call.clone() }
+    let not_obj = mcp.Tool.Call { arguments_raw: "[\"not\",\"object\"]", ..valid_call.clone() }
+    let trailing = mcp.Tool.Call { arguments_raw: "{\"path\":\"/workspace/a.txt\"} trailing", ..valid_call.clone() }
+    let dup_keys = mcp.Tool.Call {
+        arguments_raw: "{\"path\":\"/workspace/ok.txt\",\"path\":\"/etc/passwd\"}",
+        ..valid_call
+    }
+
+    provide { edict.Authorizer.AllowAll } {
+        assert gate_tool_call(agent.clone(), malformed, ["path"]) is .Some(_)
+        assert gate_tool_call(agent.clone(), not_obj, ["path"]) is .Some(_)
+        assert gate_tool_call(agent.clone(), trailing, ["path"]) is .Some(_)
+        assert gate_tool_call(agent.clone(), dup_keys, ["path"]) is .Some(_)
+
+        let err_res = try enforce_tool_call(agent.clone(), malformed, ["path"])
+        assert err_res is .Err(edict.Denied { kind: .InvalidInput, .. })
+
+        let dup_res = try enforce_tool_call(agent, dup_keys, ["path"])
+        assert dup_res is .Err(edict.Denied { kind: .InvalidInput, .. })
+    }
+}

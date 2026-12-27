@@ -1,0 +1,92 @@
+/// Pure lexical path normalization and containment checks (`caps: []`, zero filesystem I/O).
+///
+/// Security boundary: this module enforces lexical containment only (rejecting NUL bytes,
+/// backslashes, empty paths, relative paths, `..` traversal escaping the root, and sibling-prefix
+/// spoofing such as `/workspace-evil` against `/workspace`). Symlink resolution remains the
+/// responsibility of the OS/filesystem layer (for example `std.sys.Fs.resolve`).
+namespace edict
+
+/// Maximum lexical path length accepted by `normalize_path` (prevents unbounded scans).
+pub const MAX_PATH_BYTES: u64 = 4096u64
+
+/// Reason a path failed lexical validation.
+@derive(Copy, Eq, Hash, Show)
+pub enum PathError {
+    Empty
+    TooLong
+    NotAbsolute
+    InvalidByte
+    EscapesRoot
+}
+
+/// Lexically normalizes an absolute POSIX path into canonical `/a/b/c` form (or `"/"`).
+///
+/// Rejects empty strings, paths exceeding `MAX_PATH_BYTES`, non-absolute paths, NUL bytes (`0x00`),
+/// ASCII control bytes (`< 0x20`), backslashes (`\`), and any `..` segment that climbs above `/`.
+pub fn normalize_path(raw: str) -> str fails { PathError } {
+    let n = raw.len()
+    if n == 0u64 { fail .Empty }
+    if n > MAX_PATH_BYTES { fail .TooLong }
+    if raw.byte(0u64) != '/' { fail .NotAbsolute }
+
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b == 0u8 || b < 32u8 || b == 127u8 || b == '\\' {
+            fail .InvalidByte
+        }
+    }
+
+    let parts: Vec<str> = raw.split("/")
+    let stack: Vec<str> = []
+    for seg in parts {
+        if seg.len() == 0u64 || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.is_empty() {
+                fail .EscapesRoot
+            }
+            let _ = try { stack.pop()? } catch { NotFound {} => fail .EscapesRoot }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+
+    if stack.is_empty() {
+        return "/"
+    }
+    let out: str = ""
+    for seg in stack {
+        out.push("/")
+        out.push(seg)
+    }
+    out
+}
+
+/// Reports whether `candidate` lexically resolves inside (or equal to) `root`.
+///
+/// Fails closed (`false`) if either path is invalid, relative, contains NUL/control/backslash
+/// bytes, or attempts `..` traversal above `/`. Also prevents partial-segment spoofing:
+/// `is_path_under("/workspace-evil/a", "/workspace") == false`.
+pub fn is_path_under(candidate: str, root: str) -> bool {
+    let norm_cand = try { normalize_path(candidate)? } catch {
+        PathError.Empty | PathError.TooLong | PathError.NotAbsolute | PathError.InvalidByte | PathError.EscapesRoot => return false
+    }
+    let norm_root = try { normalize_path(root)? } catch {
+        PathError.Empty | PathError.TooLong | PathError.NotAbsolute | PathError.InvalidByte | PathError.EscapesRoot => return false
+    }
+
+    if norm_root == "/" {
+        return true
+    }
+    if norm_cand == norm_root {
+        return true
+    }
+    if norm_cand.len() <= norm_root.len() {
+        return false
+    }
+    if !norm_cand.starts_with(norm_root) {
+        return false
+    }
+    norm_cand.byte(norm_root.len()) == '/'
+}

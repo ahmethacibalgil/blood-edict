@@ -1,0 +1,206 @@
+/// Static policy analyzer: detects duplicate rule IDs, role graph cycles, vacuous matchers,
+/// overbroad `Permit` wildcards, and unconditionally shadowed `Permit` rules.
+namespace edict
+
+/// Classification of a static policy finding.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Finding.Kind {
+    DuplicateRuleId
+    RoleCycle
+    VacuousMatcher
+    OverbroadPermit
+    ShadowedPermit
+}
+
+/// One static finding produced by `analyze`.
+@derive(Eq, Show, std.Json)
+pub struct Finding {
+    pub kind: Finding.Kind
+    pub subject: str
+    pub detail: str
+}
+
+/// Aggregated result of `analyze(policy)`.
+@derive(Eq, Show, std.Json)
+pub struct PolicyReport {
+    pub findings: Vec<Finding> = []
+}
+
+/// Reports whether `r` contains zero findings.
+pub fn PolicyReport.is_clean(r: PolicyReport) -> bool {
+    r.findings.is_empty()
+}
+
+/// Reports whether `r` contains at least one finding of `kind`.
+pub fn PolicyReport.has_kind(r: PolicyReport, kind: Finding.Kind) -> bool {
+    for f in r.findings {
+        if f.kind == kind { return true }
+    }
+    false
+}
+
+priv fn matcher_is_vacuous(m: Matcher) -> bool {
+    match m {
+        .OneOf(xs) => xs.is_empty()
+        .PathUnder(root) => {
+            try { let _ = normalize_path(root)?; false } catch {
+                PathError.Empty | PathError.TooLong | PathError.NotAbsolute | PathError.InvalidByte | PathError.EscapesRoot => true
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn matcher_subsumes(broad: Matcher, narrow: Matcher) -> bool {
+    match broad {
+        .Any => true
+        .Exact(b) => match narrow {
+            .Exact(n) => b == n
+            _ => false
+        }
+        .Prefix(bp) => match narrow {
+            .Exact(n) => n.starts_with(bp)
+            .Prefix(np) => np.starts_with(bp)
+            _ => false
+        }
+        .PathUnder(br) => match narrow {
+            .Exact(n) => is_path_under(n, br)
+            .PathUnder(nr) => is_path_under(nr, br)
+            _ => false
+        }
+        .OneOf(bs) => match narrow {
+            .Exact(n) => bs.contains(n)
+            .OneOf(ns) => {
+                if ns.is_empty() { return false }
+                for x in ns {
+                    if !bs.contains(x) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+priv fn role_subsumes(roles: RoleGraph, forbid_role: Option<str>, permit_role: Option<str>) -> bool {
+    match forbid_role {
+        .None => true
+        .Some(fr) => match permit_role {
+            .Some(pr) => fr == pr || role_reaches(roles, pr, fr)
+            .None => false
+        }
+    }
+}
+
+priv fn forbid_shadows_permit(roles: RoleGraph, f: Rule, p: Rule) -> bool {
+    if !(f.condition is .Always) { return false }
+    if !matcher_subsumes(f.principal_kind, p.principal_kind) { return false }
+    if !matcher_subsumes(f.principal_id, p.principal_id) { return false }
+    if !role_subsumes(roles, f.role, p.role) { return false }
+    if !matcher_subsumes(f.action, p.action) { return false }
+    if !matcher_subsumes(f.resource_kind, p.resource_kind) { return false }
+    if !matcher_subsumes(f.resource_id, p.resource_id) { return false }
+    true
+}
+
+priv fn role_reaches(g: RoleGraph, start: str, target: str) -> bool {
+    let frontier: Vec<str> = g.direct_parents(start)
+    let visited: Vec<str> = []
+    while !frontier.is_empty() {
+        let next_frontier: Vec<str> = []
+        for cur in frontier {
+            if cur == target { return true }
+            if !visited.contains(cur) {
+                visited.push(cur.clone())
+                let parents = g.direct_parents(cur)
+                for p in parents {
+                    next_frontier.push(p.clone())
+                }
+            }
+        }
+        frontier = next_frontier
+    }
+    false
+}
+
+/// Runs static structural checks on `policy`.
+pub fn analyze(policy: PolicySet) -> PolicyReport {
+    let findings: Vec<Finding> = []
+
+    // 1. Duplicate rule IDs
+    let seen_ids: Vec<str> = []
+    for r in policy.rules {
+        if seen_ids.contains(r.id) {
+            findings.push(Finding {
+                kind: .DuplicateRuleId,
+                subject: r.id.clone(),
+                detail: "duplicate rule id: ${r.id}",
+            })
+        } else {
+            seen_ids.push(r.id.clone())
+        }
+    }
+
+    // 2. Role graph cycles
+    let reported_cycle_roles: Vec<str> = []
+    for edge in policy.roles.edges {
+        if !reported_cycle_roles.contains(edge.role) && role_reaches(policy.roles, edge.role, edge.role) {
+            reported_cycle_roles.push(edge.role.clone())
+            findings.push(Finding {
+                kind: .RoleCycle,
+                subject: edge.role.clone(),
+                detail: "role inheritance cycle involves role: ${edge.role}",
+            })
+        }
+    }
+
+    // 3. Vacuous matchers and overbroad Permit wildcards
+    for r in policy.rules {
+        if matcher_is_vacuous(r.principal_kind)
+            || matcher_is_vacuous(r.principal_id)
+            || matcher_is_vacuous(r.action)
+            || matcher_is_vacuous(r.resource_kind)
+            || matcher_is_vacuous(r.resource_id)
+        {
+            findings.push(Finding {
+                kind: .VacuousMatcher,
+                subject: r.id.clone(),
+                detail: "rule ${r.id} has an empty OneOf or invalid PathUnder matcher",
+            })
+        }
+
+        if r.effect is .Permit
+            && (r.principal_kind is .Any)
+            && (r.principal_id is .Any)
+            && (r.role is .None)
+            && (r.action is .Any)
+            && (r.resource_kind is .Any)
+            && (r.resource_id is .Any)
+            && (r.condition is .Always)
+        {
+            findings.push(Finding {
+                kind: .OverbroadPermit,
+                subject: r.id.clone(),
+                detail: "rule ${r.id} unconditionally permits every principal, action, and resource",
+            })
+        }
+    }
+
+    // 4. Unconditionally shadowed Permit rules
+    for p in policy.rules {
+        if !(p.effect is .Permit) { continue }
+        for f in policy.rules {
+            if !(f.effect is .Forbid) { continue }
+            if forbid_shadows_permit(policy.roles, f, p) {
+                findings.push(Finding {
+                    kind: .ShadowedPermit,
+                    subject: p.id.clone(),
+                    detail: "permit rule ${p.id} is unconditionally shadowed by forbid rule ${f.id}",
+                })
+                break
+            }
+        }
+    }
+
+    PolicyReport { findings }
+}

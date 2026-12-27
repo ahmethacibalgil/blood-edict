@@ -1,0 +1,212 @@
+/// Policy AST: `Effect`, `Matcher`, `RoleGraph`, `Condition`, `Rule`, and `PolicySet`.
+namespace edict
+
+/// Default maximum recursion depth for nested `Condition` trees (fail-closed if exceeded).
+pub const DEFAULT_MAX_CONDITION_DEPTH: u64 = 32u64
+
+/// Default maximum transitive hop depth for `RoleGraph` expansion (fail-closed if exceeded).
+pub const DEFAULT_MAX_ROLE_DEPTH: u64 = 16u64
+
+/// Rule effect. Any matching `Forbid` always overrides all matching `Permit` rules.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Effect {
+    Permit
+    Forbid
+}
+
+/// String/path predicate used to match entity kinds, IDs, and actions.
+@derive(Eq, Show, std.Json)
+pub enum Matcher {
+    Any
+    Exact(str)
+    OneOf(Vec<str>)
+    Prefix(str)
+    PathUnder(str)
+}
+
+/// Evaluates `m` against `candidate`.
+pub fn Matcher.matches(m: Matcher, candidate: str) -> bool {
+    match m {
+        .Any => true
+        .Exact(expected) => candidate == expected
+        .OneOf(values) => values.contains(candidate)
+        .Prefix(prefix) => candidate.starts_with(prefix)
+        .PathUnder(root) => is_path_under(candidate, root)
+    }
+}
+
+/// Directed role inheritance edge: `role` inherits all permissions of `inherits`.
+///
+/// Example: `RoleEdge { role: "admin", inherits: "editor" }` means a principal holding
+/// `"admin"` also satisfies checks for `"editor"`.
+@derive(Eq, Hash, Show, std.Json)
+pub struct RoleEdge {
+    pub role: str
+    pub inherits: str
+}
+
+/// Finite role-inheritance graph.
+@derive(Eq, Show, std.Json)
+pub struct RoleGraph {
+    pub edges: Vec<RoleEdge> = []
+}
+
+/// Creates an empty `RoleGraph`.
+pub fn RoleGraph.new() -> RoleGraph {
+    RoleGraph {}
+}
+
+/// Adds an inheritance edge (`role` inherits `parent`), avoiding exact duplicates.
+pub fn RoleGraph.with_parent(move g: RoleGraph, role: str, parent: str) -> RoleGraph {
+    let edges = g.edges
+    let edge = RoleEdge { role: role.clone(), inherits: parent.clone() }
+    if !edges.contains(edge) {
+        edges.push(move edge)
+    }
+    RoleGraph { edges }
+}
+
+/// Returns direct parents inherited by `role`.
+pub fn RoleGraph.direct_parents(g: RoleGraph, role: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in g.edges {
+        if e.role == role && !out.contains(e.inherits) {
+            out.push(e.inherits.clone())
+        }
+    }
+    out
+}
+
+/// Composable boolean predicate evaluated against a `Request`.
+@derive(Eq, Show, std.Json)
+pub enum Condition {
+    Always
+    SameTenant
+    IsOwner
+    HasRole(str)
+    AttrEq { target: AttrTarget, key: str, value: Value }
+    AttrIn { target: AttrTarget, key: str, values: Vec<str> }
+    AttrIntGte { target: AttrTarget, key: str, min: i64 }
+    AttrIntLte { target: AttrTarget, key: str, max: i64 }
+    AttrPathUnder { target: AttrTarget, key: str, root: str }
+    All(Vec<Condition>)
+    Any(Vec<Condition>)
+    NoneOf(Vec<Condition>)
+}
+
+/// Logical negation of `cond` (`NoneOf([cond])`).
+pub fn Condition.not(move cond: Condition) -> Condition {
+    .NoneOf([move cond])
+}
+
+/// Logical conjunction of `conds`.
+pub fn Condition.all(move conds: Vec<Condition>) -> Condition {
+    .All(move conds)
+}
+
+/// Logical disjunction of `conds`.
+pub fn Condition.any(move conds: Vec<Condition>) -> Condition {
+    .Any(move conds)
+}
+
+/// Single authorization rule.
+@derive(Eq, Show, std.Json)
+pub struct Rule {
+    pub id: str
+    pub effect: Effect
+    pub description: str = ""
+    pub principal_kind: Matcher = .Any
+    pub principal_id: Matcher = .Any
+    pub role: Option<str> = .None
+    pub action: Matcher = .Any
+    pub resource_kind: Matcher = .Any
+    pub resource_id: Matcher = .Any
+    pub condition: Condition = .Always
+}
+
+/// Starts a `Permit` rule with `id`.
+pub fn Rule.permit(id: str) -> Rule {
+    Rule { id: id.clone(), effect: .Permit }
+}
+
+/// Starts a `Forbid` rule with `id`.
+pub fn Rule.forbid(id: str) -> Rule {
+    Rule { id: id.clone(), effect: .Forbid }
+}
+
+/// Sets a human-readable description on `r`.
+pub fn Rule.with_description(move r: Rule, description: str) -> Rule {
+    Rule { description: description.clone(), ..r }
+}
+
+/// Constrains principal kind.
+pub fn Rule.for_principal_kind(move r: Rule, move m: Matcher) -> Rule {
+    Rule { principal_kind: move m, ..r }
+}
+
+/// Constrains principal ID.
+pub fn Rule.for_principal_id(move r: Rule, move m: Matcher) -> Rule {
+    Rule { principal_id: move m, ..r }
+}
+
+/// Requires the principal to hold `role` (directly or via `RoleGraph`).
+pub fn Rule.for_role(move r: Rule, role: str) -> Rule {
+    Rule { role: .Some(role.clone()), ..r }
+}
+
+/// Constrains the action matcher.
+pub fn Rule.on_action(move r: Rule, move m: Matcher) -> Rule {
+    Rule { action: move m, ..r }
+}
+
+/// Constrains the resource kind matcher.
+pub fn Rule.on_resource_kind(move r: Rule, move m: Matcher) -> Rule {
+    Rule { resource_kind: move m, ..r }
+}
+
+/// Constrains the resource ID matcher.
+pub fn Rule.on_resource_id(move r: Rule, move m: Matcher) -> Rule {
+    Rule { resource_id: move m, ..r }
+}
+
+/// Attaches a `Condition` predicate to `r`.
+pub fn Rule.when(move r: Rule, move condition: Condition) -> Rule {
+    Rule { condition: move condition, ..r }
+}
+
+/// Immutable collection of authorization rules, role inheritance edges, and safety limits.
+@derive(Eq, Show, std.Json)
+pub struct PolicySet {
+    pub rules: Vec<Rule> = []
+    pub roles: RoleGraph = RoleGraph {}
+    pub max_condition_depth: u64 = DEFAULT_MAX_CONDITION_DEPTH
+    pub max_role_depth: u64 = DEFAULT_MAX_ROLE_DEPTH
+}
+
+/// Creates an empty `PolicySet` (default deny).
+pub fn PolicySet.new() -> PolicySet {
+    PolicySet {}
+}
+
+/// Appends `rule` to `p`.
+pub fn PolicySet.with_rule(move p: PolicySet, move rule: Rule) -> PolicySet {
+    let rules = p.rules
+    rules.push(move rule)
+    PolicySet { rules, ..p }
+}
+
+/// Adds a role inheritance edge (`role` inherits `parent`).
+pub fn PolicySet.with_role_parent(move p: PolicySet, role: str, parent: str) -> PolicySet {
+    let roles = p.roles.with_parent(role, parent)
+    PolicySet { roles, ..p }
+}
+
+/// Overrides the maximum condition depth bound.
+pub fn PolicySet.with_max_condition_depth(move p: PolicySet, depth: u64) -> PolicySet {
+    PolicySet { max_condition_depth: depth, ..p }
+}
+
+/// Overrides the maximum role traversal depth bound.
+pub fn PolicySet.with_max_role_depth(move p: PolicySet, depth: u64) -> PolicySet {
+    PolicySet { max_role_depth: depth, ..p }
+}

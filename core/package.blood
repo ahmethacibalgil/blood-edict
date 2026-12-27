@@ -1,0 +1,17 @@
+/// `edict`: Pure-Blood, fail-closed, zero-capability (`caps: []`) authorization & policy engine.
+///
+/// Zero external dependencies, zero FFI, zero `unsafe`, Wasm-safe.
+/// Supports RBAC (with cycle-safe transitive role inheritance), ABAC, tenant isolation,
+/// resource ownership, traversal-safe lexical path containment, explainable audit decisions,
+/// static policy linting, and compile-time `service Authorizer` dependency injection.
+Package {
+    name: "edict"
+    version: "0.0.1"
+    src: "."
+    caps: []
+    test_caps: []
+    batches: [
+        Batch { name: "edict", include: ["core/*.blood"], exclude: ["core/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["core/*_tests.blood"] }
+    ]
+}

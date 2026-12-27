@@ -1,0 +1,130 @@
+/// Zero-socket integration tests for `edict.http.Guard` wrapping `http.App`.
+namespace edict.http
+
+priv layer DemoApi: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/invoices/{id}", 1u32)?
+        b.add(.Delete, "/invoices/{id}", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) {
+            return r
+        }
+        http.Response.ok("ok")
+    }
+}
+
+/// Simulates an authoritative DB/route lookup where `/invoices/acme_*` belongs to tenant `acme`
+/// and `/invoices/beta_*` belongs to tenant `beta`, ignoring any client-supplied tenant header.
+priv layer InvoiceDbResolver: ResourceResolver {
+    fn resolve(_req: http.Request, path: str) -> edict.Resource {
+        let res = edict.Resource.new("HttpRoute", path)
+        if path.starts_with("/invoices/acme_") {
+            res = res.with_tenant("acme")
+        } else if path.starts_with("/invoices/beta_") {
+            res = res.with_tenant("beta")
+        }
+        res
+    }
+}
+
+priv fn api_policy() -> edict.PolicySet {
+    edict.PolicySet.new()
+        .with_role_parent("admin", "viewer")
+        .with_rule(
+            edict.Rule.permit("viewer_get_invoices")
+                .for_role("viewer")
+                .on_action(.Exact("http:GET"))
+                .on_resource_kind(.Exact("HttpRoute"))
+                .on_resource_id(.PathUnder("/invoices"))
+                .when(.SameTenant)
+        )
+        .with_rule(
+            edict.Rule.permit("admin_delete_invoices")
+                .for_role("admin")
+                .on_action(.Exact("http:DELETE"))
+                .on_resource_kind(.Exact("HttpRoute"))
+                .on_resource_id(.PathUnder("/invoices"))
+                .when(.SameTenant)
+        )
+}
+
+test "Guard with authoritative ResourceResolver blocks client X-Tenant-Id spoofing" {
+    let viewer = edict.Principal.new("User", "carol").with_role("viewer").with_tenant("acme")
+
+    provide {
+        DemoApi,
+        PrincipalResolver.Fixed(viewer),
+        InvoiceDbResolver,
+        edict.Authorizer.Static(api_policy()),
+        Guard,
+    } {
+        let ok_resp = http.call(.Get, "/invoices/acme_42")
+        assert ok_resp.status == 200u16
+
+        // Even if the client spoofs X-Tenant-Id: acme, DB-resolved tenant is beta -> 403.
+        let spoof_resp = http.call(.Get, "/invoices/beta_99", "X-Tenant-Id: acme\r\n")
+        assert spoof_resp.status == 403u16
+
+        let del_resp = http.call(.Delete, "/invoices/acme_42")
+        assert del_resp.status == 403u16
+    }
+}
+
+test "Guard with TrustedTenantHeader enforces gateway-injected tenant header" {
+    let viewer = edict.Principal.new("User", "carol").with_role("viewer").with_tenant("acme")
+
+    provide {
+        DemoApi,
+        PrincipalResolver.Fixed(viewer),
+        ResourceResolver.TrustedTenantHeader("X-Verified-Tenant"),
+        edict.Authorizer.Static(api_policy()),
+        Guard,
+    } {
+        let ok_resp = http.call(.Get, "/invoices/42", "X-Verified-Tenant: acme\r\n")
+        assert ok_resp.status == 200u16
+
+        let cross_resp = http.call(.Get, "/invoices/42", "X-Verified-Tenant: beta\r\n")
+        assert cross_resp.status == 403u16
+    }
+}
+
+test "Guard fails closed with 401 when PrincipalResolver returns None" {
+    provide {
+        DemoApi,
+        PrincipalResolver.Anonymous,
+        ResourceResolver.RouteOnly,
+        edict.Authorizer.AllowAll,
+        Guard,
+    } {
+        let resp = http.call(.Get, "/invoices/42")
+        assert resp.status == 401u16
+    }
+}
+
+test "invalid UTF-8 and percent-encoded traversal paths fail closed even under AllowAll" {
+    assert (try validate_http_path(b"/invoices/\xff")) is .Err(.InvalidUtf8)
+    assert (try validate_http_path(b"/invoices/%2e%2e/admin")) is .Err(.EncodedTraversal)
+    assert (try validate_http_path(b"/invoices/%00")) is .Err(.EncodedTraversal)
+
+    let user = edict.Principal.new("User", "alice")
+
+    provide {
+        DemoApi,
+        PrincipalResolver.Fixed(user),
+        ResourceResolver.RouteOnly,
+        edict.Authorizer.AllowAll,
+        Guard,
+    } {
+        let encoded_dot = http.call(.Get, "/invoices/%2e%2e/admin")
+        assert encoded_dot.status == 403u16
+
+        let encoded_slash = http.call(.Get, "/invoices/42%2fsecret")
+        assert encoded_slash.status == 403u16
+
+        let bad_utf8: [u8] = b"GET /invoices/\xff HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        let raw_res = http.call_raw(bad_utf8, http.Config {})
+        assert raw_res.status == 400u16 || raw_res.status == 403u16
+    }
+}

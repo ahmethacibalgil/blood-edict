@@ -1,0 +1,224 @@
+/// Fail-closed MCP tool, resource, and prompt authorization adapter (`caps: []`).
+namespace edict.mcp
+
+/// Maximum top-level JSON fields inspected in `call.arguments_raw` before failing closed.
+pub const MAX_JSON_FIELDS: u64 = 1024u64
+
+/// Reason `call.arguments_raw` failed strict RFC 8259 JSON object validation.
+@derive(Copy, Eq, Hash, Show)
+pub enum ArgumentError {
+    MalformedJson
+    NotObject
+    TrailingData
+    DuplicateKey
+    TooManyKeys
+}
+
+/// Extracts a scalar `edict.Attr` from a validated JSON value `Cursor`.
+/// Non-scalar values (arrays, objects, null, floats) return `.None`.
+priv fn cursor_to_scalar_attr(key: str, val_cur: std.json.Cursor) -> Option<edict.Attr> {
+    if try { let s = val_cur.as_str()?; return .Some(edict.Attr.text(key, s)) } catch { std.json.Bad { .. } => false } {
+        return .None
+    }
+    if try { let b = val_cur.as_bool()?; return .Some(edict.Attr.flag(key, b)) } catch { std.json.Bad { .. } => false } {
+        return .None
+    }
+    if try { let n = val_cur.as_i64()?; return .Some(edict.Attr.int(key, n)) } catch { std.json.Bad { .. } => false } {
+        return .None
+    }
+    .None
+}
+
+priv fn slice_contains(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Strictly validates that `arguments_raw` is a complete RFC 8259 JSON object with no trailing
+/// bytes and no duplicate top-level keys, then extracts scalar attributes for keys in `arg_keys`.
+priv fn validate_and_extract_args(arguments_raw: str, arg_keys: [str]) -> Vec<edict.Attr> fails { ArgumentError } {
+    if arg_keys.len() > edict.MAX_ATTRS {
+        fail .TooManyKeys
+    }
+    let raw_bytes = std.bytes.of_str(arguments_raw)
+    let peek = std.json.Cursor.new(raw_bytes.view_of())
+    let kind = try { peek.kind()? } catch { std.json.Bad { .. } => fail .MalformedJson }
+    if !(kind is .Object) {
+        fail .NotObject
+    }
+
+    let validator = std.json.Cursor.new(raw_bytes.view_of())
+    try { validator.skip_value()? } catch { std.json.Bad { .. } => fail .MalformedJson }
+    if !validator.at_end() {
+        fail .TrailingData
+    }
+
+    let iter = std.json.Cursor.new(raw_bytes.view_of())
+    let seen_keys: Vec<str> = []
+    let extracted: Vec<edict.Attr> = []
+    let count: u64 = 0u64
+
+    while true {
+        let next = try { iter.next_field()? } catch { std.json.Bad { .. } => fail .MalformedJson }
+        let .Some(field) = next else { break }
+        count += 1u64
+        if count > MAX_JSON_FIELDS {
+            fail .TooManyKeys
+        }
+        let key = try { field.key_str()? } catch { std.json.Bad { .. } => fail .MalformedJson }
+        if seen_keys.contains(key) {
+            fail .DuplicateKey
+        }
+        seen_keys.push(key.clone())
+
+        if slice_contains(arg_keys, key) {
+            if cursor_to_scalar_attr(key, field.value) is .Some(attr) {
+                extracted.push(move attr)
+            }
+        }
+    }
+
+    extracted
+}
+
+/// Converts an `mcp.Tool.Call` into an `edict.Request`:
+/// - `action`: `"mcp:tool:${call.name}"`
+/// - `resource`: `Entity("McpTool", call.name)`
+/// - `context`: extracted scalar values for each key in `arg_keys`.
+///
+/// Fails closed with `ArgumentError` if `call.arguments_raw` is malformed JSON, not a JSON object,
+/// has trailing bytes, contains duplicate top-level keys, or exceeds field limits.
+pub fn request_from_tool_call(
+    move principal: edict.Principal,
+    call: mcp.Tool.Call,
+    arg_keys: [str],
+) -> edict.Request fails { ArgumentError } {
+    let attrs = validate_and_extract_args(call.arguments_raw, arg_keys)?
+    let req = edict.Request.new(
+        move principal,
+        "mcp:tool:${call.name}",
+        edict.Resource.new("McpTool", call.name),
+    )
+    for attr in attrs {
+        req = req.with_context(attr.clone())
+    }
+    req
+}
+
+/// Converts an `mcp.Resource.Read` into an `edict.Request`:
+/// - `action`: `"mcp:resource:read"`
+/// - `resource`: `Entity("McpResource", read.uri)` with attribute `uri`.
+pub fn request_from_resource_read(
+    move principal: edict.Principal,
+    read: mcp.Resource.Read,
+) -> edict.Request {
+    let res = edict.Resource.new("McpResource", read.uri)
+        .with_attr(edict.Attr.text("uri", read.uri))
+    edict.Request.new(move principal, "mcp:resource:read", move res)
+}
+
+/// Converts an `mcp.Prompt.Get` into an `edict.Request`:
+/// - `action`: `"mcp:prompt:get"`
+/// - `resource`: `Entity("McpPrompt", prompt.name)`
+/// - `context`: prompt arguments copied as string attributes (bounded by `edict.MAX_ATTRS`).
+pub fn request_from_prompt_get(
+    move principal: edict.Principal,
+    prompt: mcp.Prompt.Get,
+) -> edict.Request {
+    let req = edict.Request.new(
+        move principal,
+        "mcp:prompt:get",
+        edict.Resource.new("McpPrompt", prompt.name),
+    )
+    for i in 0u64..prompt.arguments.len() {
+        let (k, v) = prompt.arguments[i]
+        req = req.with_context(edict.Attr.text(k, v))
+    }
+    req
+}
+
+/// Authorizes an `mcp.Tool.Call` via the provided `edict.Authorizer`.
+///
+/// Returns `.None` when allowed, or `.Some(mcp.Tool.Result.error(...))` when denied (including
+/// malformed, non-object, trailing, or duplicate-key JSON tool arguments).
+pub fn gate_tool_call(
+    move principal: edict.Principal,
+    call: mcp.Tool.Call,
+    arg_keys: [str],
+) -> Option<mcp.Tool.Result> needs { edict.Authorizer } {
+    let req = try {
+        request_from_tool_call(move principal, call, arg_keys)?
+    } catch {
+        ArgumentError.MalformedJson
+        | ArgumentError.NotObject
+        | ArgumentError.TrailingData
+        | ArgumentError.DuplicateKey
+        | ArgumentError.TooManyKeys => {
+            return .Some(mcp.Tool.Result.error("authorization denied: malformed tool arguments"))
+        }
+    }
+    let d = edict.check(req)
+    if d.is_allowed() {
+        .None
+    } else {
+        .Some(mcp.Tool.Result.error("authorization denied: ${d.reason}"))
+    }
+}
+
+/// Authorizes an `mcp.Tool.Call` via `edict.Authorizer`, failing with `edict.Denied` on denial
+/// (with `DenyKind.InvalidInput` on malformed/ambiguous JSON arguments).
+pub fn enforce_tool_call(
+    move principal: edict.Principal,
+    call: mcp.Tool.Call,
+    arg_keys: [str],
+) -> () needs { edict.Authorizer } fails { edict.Denied } {
+    let req = try {
+        request_from_tool_call(move principal, call, arg_keys)?
+    } catch {
+        ArgumentError.MalformedJson
+        | ArgumentError.NotObject
+        | ArgumentError.TrailingData
+        | ArgumentError.DuplicateKey
+        | ArgumentError.TooManyKeys => {
+            fail edict.Denied {
+                kind: .InvalidInput,
+                forbidden_by: [],
+                reason: "denied: malformed tool arguments",
+            }
+        }
+    }
+    edict.enforce(req)?
+}
+
+/// Builds a ready-to-use fail-closed policy for read-only workspace agents:
+/// - Permits only `read_tools` (matched as `"mcp:tool:<name>"`) when `path_key` is lexically
+///   inside `root`.
+/// - Explicitly forbids common destructive tools (`shell`, `exec`, `fs.write`, `fs.delete`).
+pub fn read_only_workspace_policy(
+    root: str,
+    read_tools: [str],
+    path_key: str = "path",
+) -> edict.PolicySet {
+    let allowed_actions: Vec<str> = []
+    for t in read_tools {
+        allowed_actions.push("mcp:tool:${t}")
+    }
+    edict.PolicySet.new()
+        .with_rule(
+            edict.Rule.permit("mcp_workspace_read")
+                .on_action(.OneOf(allowed_actions))
+                .on_resource_kind(.Exact("McpTool"))
+                .when(.AttrPathUnder { target: .Context, key: path_key.clone(), root: root.clone() })
+        )
+        .with_rule(
+            edict.Rule.forbid("mcp_forbid_destructive")
+                .on_action(.OneOf([
+                    "mcp:tool:shell",
+                    "mcp:tool:exec",
+                    "mcp:tool:fs.write",
+                    "mcp:tool:fs.delete",
+                ]))
+        )
+}

@@ -1,0 +1,19 @@
+/// `edict.mcp`: Zero-capability (`caps: []`) authorization gate for Blood's `pkg/mcp` server.
+///
+/// Translates `mcp.Tool.Call`, `mcp.Resource.Read`, and `mcp.Prompt.Get` into `edict.Request`
+/// with safe top-level JSON argument extraction and fail-closed `mcp.Tool.Result.error` gating.
+Package {
+    name: "edict.mcp"
+    version: "0.0.1"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "edict" }
+        Dep { name: "mcp", source: .Blood }
+    ]
+    batches: [
+        Batch { name: "edict.mcp", include: ["mcp/*.blood"], exclude: ["mcp/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["mcp/*_tests.blood"] }
+    ]
+}
