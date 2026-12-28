@@ -3,7 +3,12 @@
 All notable changes to `blood-edict` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-Because Blood is pre-alpha (`0.0.23`), breaking changes may occur before `1.0.0`.
+Because Blood is pre-alpha (`0.0.25`), breaking changes may occur before `1.0.0`.
+
+## [Unreleased]
+
+### Changed
+- Tested with Blood `v0.0.25`; no source changes were needed.
 
 ## [0.0.2] - 2026-12-28
 

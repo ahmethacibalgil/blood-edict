@@ -1,6 +1,6 @@
 # blood-edict — Agent Integration Guide
 
-Pure-Blood, fail-closed, `pkg/verify`-checked authorization & policy engine for Blood `v0.0.23`.
+Pure-Blood, fail-closed, `pkg/verify`-checked authorization & policy engine for Blood `v0.0.25`.
 
 ## Workspace Layout
 

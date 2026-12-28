@@ -2,13 +2,13 @@
 
 **Pure-Blood, fail-closed, `pkg/verify`-checked authorization & policy engine for [Blood](https://github.com/anomalyco/blood).**
 
-![Blood v0.0.23](https://img.shields.io/badge/Blood-v0.0.23-991b1b)
+![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-991b1b)
 ![Capabilities: caps []](https://img.shields.io/badge/caps-%5B%5D%20(core%2Fverify%2Fmcp)-0f172a)
 ![Zero FFI](https://img.shields.io/badge/FFI-Zero-15803d)
 ![License: MIT](https://img.shields.io/badge/license-MIT-15803d)
 
 > [!WARNING]
-> **Pre-alpha (`v0.0.2`).** Tested with Blood `v0.0.23` (`#d1b78d0b`). Blood itself has no backward compatibility before 1.0; pin `toolchain: "0.0.23"` in `workspace.blood`.
+> **Pre-alpha (`v0.0.2`).** Tested with Blood `v0.0.25`. Blood itself has no backward compatibility before 1.0; pin `toolchain: "0.0.25"` in `workspace.blood`.
 
 ---
 
