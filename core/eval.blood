@@ -49,10 +49,15 @@ pub struct Denied {
 }
 
 /// Internal evaluation state returned by condition/role checks so limit hits fail closed.
+///
+/// `Indeterminate` means the inspected value is present but cannot be evaluated (wrong attribute
+/// type, or a path that fails lexical normalization). It never satisfies a `Permit`, and it always
+/// triggers a `Forbid`, so malformed input cannot slip past either effect.
 @derive(Copy, Eq)
 priv enum EvalResult {
     Matched
     NotMatched
+    Indeterminate
     LimitExceeded
 }
 
@@ -62,6 +67,7 @@ pub fn principal_has_role(roles: RoleGraph, principal: Principal, target_role: s
     match check_role_bounded(roles, principal, target_role, max_depth) {
         .Matched => true
         .NotMatched => false
+        .Indeterminate => false
         .LimitExceeded => false
     }
 }
@@ -111,6 +117,41 @@ priv fn check_role_bounded(roles: RoleGraph, principal: Principal, target_role: 
         depth += 1u64
     }
     .NotMatched
+}
+
+priv fn eval_bool(matched: bool) -> EvalResult {
+    if matched { .Matched } else { .NotMatched }
+}
+
+/// Path containment that reports un-normalizable input as `Indeterminate` instead of "outside".
+priv fn eval_path_under(candidate: str, root: str) -> EvalResult {
+    let valid = try {
+        let _ = normalize_path(candidate)?
+        let _ = normalize_path(root)?
+        true
+    } catch {
+        PathError.Empty | PathError.TooLong | PathError.NotAbsolute | PathError.InvalidByte | PathError.EscapesRoot => false
+    }
+    if !valid { return .Indeterminate }
+    eval_bool(is_path_under(candidate, root))
+}
+
+priv fn eval_matcher(m: Matcher, candidate: str) -> EvalResult {
+    match m {
+        .PathUnder(root) => eval_path_under(candidate, root)
+        _ => eval_bool(m.matches(candidate))
+    }
+}
+
+priv fn same_value_type(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Bool(_), .Bool(_)) => true
+        (.Int(_), .Int(_)) => true
+        (.Str(_), .Str(_)) => true
+        (.Entity(_), .Entity(_)) => true
+        (.StrList(_), .StrList(_)) => true
+        _ => false
+    }
 }
 
 priv fn target_attrs(req: Request, target: AttrTarget) -> Vec<Attr> {
@@ -165,7 +206,7 @@ priv fn eval_condition(policy: PolicySet, req: Request, cond: Condition, depth: 
             let bag = target_attrs(req, target)
             if bag.len() > MAX_ATTRS { return .LimitExceeded }
             match find_attr(bag.view_of(), key) {
-                .Some(found) => if found == value { .Matched } else { .NotMatched }
+                .Some(found) => if same_value_type(found, value) { eval_bool(found == value) } else { .Indeterminate }
                 .None => .NotMatched
             }
         }
@@ -174,7 +215,8 @@ priv fn eval_condition(policy: PolicySet, req: Request, cond: Condition, depth: 
             if bag.len() > MAX_ATTRS { return .LimitExceeded }
             match find_attr(bag.view_of(), key) {
                 .Some(.Str(s)) => if values.contains(s) { .Matched } else { .NotMatched }
-                _ => .NotMatched
+                .Some(_) => .Indeterminate
+                .None => .NotMatched
             }
         }
         .AttrIntGte { target, key, min } => {
@@ -182,7 +224,8 @@ priv fn eval_condition(policy: PolicySet, req: Request, cond: Condition, depth: 
             if bag.len() > MAX_ATTRS { return .LimitExceeded }
             match find_attr(bag.view_of(), key) {
                 .Some(.Int(v)) => if v >= min { .Matched } else { .NotMatched }
-                _ => .NotMatched
+                .Some(_) => .Indeterminate
+                .None => .NotMatched
             }
         }
         .AttrIntLte { target, key, max } => {
@@ -190,66 +233,83 @@ priv fn eval_condition(policy: PolicySet, req: Request, cond: Condition, depth: 
             if bag.len() > MAX_ATTRS { return .LimitExceeded }
             match find_attr(bag.view_of(), key) {
                 .Some(.Int(v)) => if v <= max { .Matched } else { .NotMatched }
-                _ => .NotMatched
+                .Some(_) => .Indeterminate
+                .None => .NotMatched
             }
         }
         .AttrPathUnder { target, key, root } => {
             let bag = target_attrs(req, target)
             if bag.len() > MAX_ATTRS { return .LimitExceeded }
             match find_attr(bag.view_of(), key) {
-                .Some(.Str(path)) => if is_path_under(path, root) { .Matched } else { .NotMatched }
-                _ => .NotMatched
+                .Some(.Str(path)) => eval_path_under(path, root)
+                .Some(_) => .Indeterminate
+                .None => .NotMatched
             }
         }
         .All(items) => {
+            let indeterminate = false
             for item in items {
                 match eval_condition(policy, req, item, depth + 1u64) {
                     .Matched => continue
                     .NotMatched => return .NotMatched
+                    .Indeterminate => { indeterminate = true }
                     .LimitExceeded => return .LimitExceeded
                 }
             }
-            .Matched
+            if indeterminate { .Indeterminate } else { .Matched }
         }
         .Any(items) => {
+            let indeterminate = false
             for item in items {
                 match eval_condition(policy, req, item, depth + 1u64) {
                     .Matched => return .Matched
                     .NotMatched => continue
+                    .Indeterminate => { indeterminate = true }
                     .LimitExceeded => return .LimitExceeded
                 }
             }
-            .NotMatched
+            if indeterminate { .Indeterminate } else { .NotMatched }
         }
         .NoneOf(items) => {
+            let indeterminate = false
             for item in items {
                 match eval_condition(policy, req, item, depth + 1u64) {
                     .Matched => return .NotMatched
                     .NotMatched => continue
+                    .Indeterminate => { indeterminate = true }
                     .LimitExceeded => return .LimitExceeded
                 }
             }
-            .Matched
+            if indeterminate { .Indeterminate } else { .Matched }
         }
     }
 }
 
 priv fn rule_matches(policy: PolicySet, req: Request, rule: Rule) -> EvalResult {
-    if !rule.principal_kind.matches(req.principal.entity.kind) { return .NotMatched }
-    if !rule.principal_id.matches(req.principal.entity.id) { return .NotMatched }
-    if !rule.action.matches(req.action) { return .NotMatched }
-    if !rule.resource_kind.matches(req.resource.entity.kind) { return .NotMatched }
-    if !rule.resource_id.matches(req.resource.entity.id) { return .NotMatched }
+    let indeterminate = false
+    let matcher_results: [EvalResult; 5] = [
+        eval_matcher(rule.principal_kind, req.principal.entity.kind),
+        eval_matcher(rule.principal_id, req.principal.entity.id),
+        eval_matcher(rule.action, req.action),
+        eval_matcher(rule.resource_kind, req.resource.entity.kind),
+        eval_matcher(rule.resource_id, req.resource.entity.id),
+    ]
+    for r in matcher_results {
+        if r is .NotMatched { return .NotMatched }
+        if r is .Indeterminate { indeterminate = true }
+    }
 
     if rule.role is .Some(required_role) {
         match check_role_bounded(policy.roles, req.principal, required_role, policy.max_role_depth) {
             .Matched => ()
             .NotMatched => return .NotMatched
+            .Indeterminate => { indeterminate = true }
             .LimitExceeded => return .LimitExceeded
         }
     }
 
-    eval_condition(policy, req, rule.condition, 0u64)
+    let cond = eval_condition(policy, req, rule.condition, 0u64)
+    if indeterminate && cond is .Matched { .Indeterminate } else { cond }
 }
 
 /// Evaluates `req` against `policy` using Cedar-style fail-closed semantics:
@@ -257,6 +317,9 @@ priv fn rule_matches(policy: PolicySet, req: Request, rule: Rule) -> EvalResult 
 /// 1. If any attribute/role bag exceeds `MAX_ATTRS`, or any rule hits a recursion or role-depth
 ///    limit, immediately returns `Deny(LimitExceeded)`.
 /// 2. If one or more `Forbid` rules match, returns `Deny(ExplicitForbid)` even if `Permit` rules match.
+///    A `Forbid` rule that cannot be evaluated because a value is present but malformed (wrong
+///    attribute type, or a path that fails `normalize_path`) also denies, as `Deny(InvalidInput)`.
+///    A missing attribute is not malformed: it simply does not match.
 /// 3. If at least one `Permit` rule matches and zero `Forbid` rules match, returns `Allow`.
 /// 4. Otherwise returns `Deny(DefaultDeny)`.
 pub fn evaluate(policy: PolicySet, req: Request) -> Decision {
@@ -276,6 +339,7 @@ pub fn evaluate(policy: PolicySet, req: Request) -> Decision {
 
     let permitted_by: Vec<str> = []
     let forbidden_by: Vec<str> = []
+    let invalid_forbids: Vec<str> = []
 
     for rule in policy.rules {
         if exceeds_condition_depth(rule.condition, policy.max_condition_depth, 0u64) {
@@ -303,6 +367,9 @@ pub fn evaluate(policy: PolicySet, req: Request) -> Decision {
                     .Forbid => forbidden_by.push(rule.id.clone())
                 }
             }
+            .Indeterminate => {
+                if rule.effect is .Forbid { invalid_forbids.push(rule.id.clone()) }
+            }
             .NotMatched => ()
         }
     }
@@ -315,6 +382,17 @@ pub fn evaluate(policy: PolicySet, req: Request) -> Decision {
             permitted_by,
             forbidden_by,
             reason: "denied by forbid rule(s): $joined",
+        }
+    }
+
+    if !invalid_forbids.is_empty() {
+        let joined = std.text.join(invalid_forbids, ", ")
+        return Decision {
+            outcome: .Deny,
+            deny_kind: .Some(.InvalidInput),
+            permitted_by,
+            forbidden_by: invalid_forbids,
+            reason: "denied: malformed input for forbid rule(s): $joined",
         }
     }
 

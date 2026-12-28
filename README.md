@@ -8,7 +8,7 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-15803d)
 
 > [!WARNING]
-> **Pre-alpha (`v0.0.1`).** Tested with Blood `v0.0.23` (`#d1b78d0b`). Blood itself has no backward compatibility before 1.0; pin `toolchain: "0.0.23"` in `workspace.blood`.
+> **Pre-alpha (`v0.0.2`).** Tested with Blood `v0.0.23` (`#d1b78d0b`). Blood itself has no backward compatibility before 1.0; pin `toolchain: "0.0.23"` in `workspace.blood`.
 
 ---
 
@@ -41,7 +41,7 @@ Authorization libraries exist in every language, but Blood's design unlocks four
 Paste this into your coding agent:
 
 ```text
-Add blood-edict from https://github.com/ahmethacibalgil/blood-edict@v0.0.1 (read AGENTS.md first). Add `edict` to dependencies (and `edict.verify` to `test_deps`), lock dependencies, and verify with a working authorization test.
+Add blood-edict from https://github.com/ahmethacibalgil/blood-edict@v0.0.2 (read AGENTS.md first). Add `edict` to dependencies (and `edict.verify` to `test_deps`), lock dependencies, and verify with a working authorization test.
 ```
 
 ---
@@ -74,16 +74,16 @@ blood-edict/
 
 ```sh
 # 1. Core policy engine (caps: [], zero grants required)
-blood pkg add github:ahmethacibalgil/blood-edict@v0.0.1 --name edict --path core
+blood pkg add github:ahmethacibalgil/blood-edict@v0.0.2 --name edict --path core
 
 # 2. Optional: policy verifier & algebra fuzzer (add as test dependency)
-blood pkg add github:ahmethacibalgil/blood-edict@v0.0.1 --name edict.verify --path verify --test
+blood pkg add github:ahmethacibalgil/blood-edict@v0.0.2 --name edict.verify --path verify --test
 
 # 3. Optional: MCP tool gate (caps: [], zero grants required)
-blood pkg add github:ahmethacibalgil/blood-edict@v0.0.1 --name edict.mcp --path mcp
+blood pkg add github:ahmethacibalgil/blood-edict@v0.0.2 --name edict.mcp --path mcp
 
 # 4. Optional: HTTP Guard middleware (requires matching caps ceiling + workspace grants; see below)
-blood pkg add github:ahmethacibalgil/blood-edict@v0.0.1 --name edict.http --path http \
+blood pkg add github:ahmethacibalgil/blood-edict@v0.0.2 --name edict.http --path http \
   --caps Clock,Fs,Net,Process,Random,Scheduler
 
 blood pkg lock
@@ -93,6 +93,7 @@ blood pkg lock
 > **`edict.http` capability & workspace grant requirements:** Your consuming package must include `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` in its `caps` (or `test_caps`), and your `workspace.blood` must grant transitive `pkg/http` capabilities:
 > ```blood
 > grants: [
+>     Grant { via: ["edict.http", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 >     Grant { via: ["edict.http", "http", "schedule"], caps: [.Clock] }
 >     Grant { via: ["edict.http", "http", "tls"], caps: [.Fs] }
 >     Grant { via: ["edict.http", "http", "tls.io"], caps: [.Fs, .Net] }
@@ -107,13 +108,13 @@ Package {
     deps: [
         Dep {
             name: "edict"
-            source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.1", path: "core" }
+            source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.2", path: "core" }
         }
     ]
     test_deps: [
         Dep {
             name: "edict.verify"
-            source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.1", path: "verify" }
+            source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.2", path: "verify" }
         }
     ]
 }
@@ -240,7 +241,8 @@ provide {
 
 - **Lexical path containment only:** `edict.is_path_under` rejects empty paths, relative paths, NUL/control bytes, backslashes, `..` root escapes, and sibling prefix spoofing (`/workspace-evil` vs `/workspace`) with `caps: []`. Symlink resolution belongs to the OS/filesystem layer (e.g. `std.sys.Fs.resolve`).
 - **HTTP path hardening:** `edict.http.validate_http_path` rejects invalid UTF-8, NUL/control bytes, backslashes, malformed `%` escapes, and percent-encoded `%00`/`%2e`/`%2f`/`%5c` (case-insensitive) fail-closed before authorization so downstream URL decoders cannot smuggle traversal past lexical path rules.
-- **Strict MCP JSON validation:** `edict.mcp` strictly validates RFC 8259 JSON objects, rejecting malformed JSON, non-object payloads, trailing data, duplicate top-level keys, and oversized field counts fail-closed (`DenyKind.InvalidInput`) before evaluation.
+- **Strict MCP JSON validation:** `edict.mcp` strictly validates RFC 8259 JSON objects, rejecting malformed JSON, non-object payloads, trailing data, duplicate top-level keys, oversized field counts, and non-scalar values for the listed `arg_keys` fail-closed (`DenyKind.InvalidInput`) before evaluation.
+- **Malformed input triggers `Forbid`:** If a value inspected by a `Forbid` rule is present but has the wrong type, or is not a valid absolute path for `AttrPathUnder` / `PathUnder`, the request is denied (`DenyKind.InvalidInput`). A *missing* attribute does not match, so pair such rules with a `Permit` that requires the attribute. Scope `PathUnder` ID matchers with `on_resource_kind`, since non-path IDs count as malformed.
 - **Fail-closed evaluation limits:** Exceeding `MAX_ATTRS` (128 attributes/roles per bag), `max_condition_depth` (default `32`, checked upfront so `Any`/`All`/`NoneOf` short-circuiting cannot mask deep trees), or `max_role_depth` (default `16`) immediately fails closed (`Deny(LimitExceeded)`).
 - **Authentication is upstream:** `edict` authorizes an authenticated `Principal`; JWT/session signature verification happens before constructing `Principal`.
 - **No secret leakage in audit reasons:** `Decision.reason` includes only rule IDs and decision classes, never attribute values.
@@ -250,7 +252,7 @@ provide {
 ## Development & Verification
 
 ```sh
-blood pkg lock
+blood pkg fetch
 blood check
 blood test
 blood lint

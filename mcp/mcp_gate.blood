@@ -12,10 +12,11 @@ pub enum ArgumentError {
     TrailingData
     DuplicateKey
     TooManyKeys
+    UnsupportedValue
 }
 
 /// Extracts a scalar `edict.Attr` from a validated JSON value `Cursor`.
-/// Non-scalar values (arrays, objects, null, floats) return `.None`.
+/// Non-scalar values (arrays, objects, null, floats, out-of-range integers) return `.None`.
 priv fn cursor_to_scalar_attr(key: str, val_cur: std.json.Cursor) -> Option<edict.Attr> {
     if try { let s = val_cur.as_str()?; return .Some(edict.Attr.text(key, s)) } catch { std.json.Bad { .. } => false } {
         return .None
@@ -38,6 +39,10 @@ priv fn slice_contains(xs: [str], target: str) -> bool {
 
 /// Strictly validates that `arguments_raw` is a complete RFC 8259 JSON object with no trailing
 /// bytes and no duplicate top-level keys, then extracts scalar attributes for keys in `arg_keys`.
+///
+/// A key listed in `arg_keys` whose value is not a string, boolean, or `i64` fails with
+/// `UnsupportedValue`: dropping it silently would let `{"path":["/etc/passwd"]}` skip a `Forbid`
+/// rule on `path`. `null` is treated like an absent key.
 priv fn validate_and_extract_args(arguments_raw: str, arg_keys: [str]) -> Vec<edict.Attr> fails { ArgumentError } {
     if arg_keys.len() > edict.MAX_ATTRS {
         fail .TooManyKeys
@@ -74,7 +79,9 @@ priv fn validate_and_extract_args(arguments_raw: str, arg_keys: [str]) -> Vec<ed
         seen_keys.push(key.clone())
 
         if slice_contains(arg_keys, key) {
-            if cursor_to_scalar_attr(key, field.value) is .Some(attr) {
+            let value_kind = try { field.value.kind()? } catch { std.json.Bad { .. } => fail .MalformedJson }
+            if !(value_kind is .Null) {
+                let .Some(attr) = cursor_to_scalar_attr(key, field.value) else { fail .UnsupportedValue }
                 extracted.push(move attr)
             }
         }
@@ -89,7 +96,8 @@ priv fn validate_and_extract_args(arguments_raw: str, arg_keys: [str]) -> Vec<ed
 /// - `context`: extracted scalar values for each key in `arg_keys`.
 ///
 /// Fails closed with `ArgumentError` if `call.arguments_raw` is malformed JSON, not a JSON object,
-/// has trailing bytes, contains duplicate top-level keys, or exceeds field limits.
+/// has trailing bytes, contains duplicate top-level keys, exceeds field limits, or carries a
+/// non-scalar value for a key in `arg_keys`.
 pub fn request_from_tool_call(
     move principal: edict.Principal,
     call: mcp.Tool.Call,
@@ -155,7 +163,8 @@ pub fn gate_tool_call(
         | ArgumentError.NotObject
         | ArgumentError.TrailingData
         | ArgumentError.DuplicateKey
-        | ArgumentError.TooManyKeys => {
+        | ArgumentError.TooManyKeys
+        | ArgumentError.UnsupportedValue => {
             return .Some(mcp.Tool.Result.error("authorization denied: malformed tool arguments"))
         }
     }
@@ -181,7 +190,8 @@ pub fn enforce_tool_call(
         | ArgumentError.NotObject
         | ArgumentError.TrailingData
         | ArgumentError.DuplicateKey
-        | ArgumentError.TooManyKeys => {
+        | ArgumentError.TooManyKeys
+        | ArgumentError.UnsupportedValue => {
             fail edict.Denied {
                 kind: .InvalidInput,
                 forbidden_by: [],

@@ -267,3 +267,60 @@ test "static analyzer catches transitive role shadowing" {
     let report = analyze(p)
     assert report.has_kind(.ShadowedPermit)
 }
+
+priv fn ctx_request(move attr: Attr) -> Request {
+    Request.new(Principal.new("Agent", "a"), "write", Resource.new("Tool", "t")).with_context(move attr)
+}
+
+test "forbid on AttrPathUnder denies malformed paths but not missing or outside ones" {
+    let p = PolicySet.new()
+        .with_rule(Rule.permit("write").on_action(.Exact("write")))
+        .with_rule(Rule.forbid("git_dir").when(.AttrPathUnder { target: .Context, key: "path", root: "/workspace/.git" }))
+
+    let direct = evaluate(p, ctx_request(Attr.text("path", "/workspace/.git/config")))
+    assert direct.deny_kind == .Some(.ExplicitForbid)
+
+    for bad in [".git/config", "", "/../workspace/.git/config", "/workspace\\.git"] {
+        let d = evaluate(p, ctx_request(Attr.text("path", bad)))
+        assert d.is_denied()
+        assert d.deny_kind == .Some(.InvalidInput)
+        assert d.forbidden_by == ["git_dir"]
+    }
+    assert evaluate(p, ctx_request(Attr.str_list("path", ["/workspace/.git/config"]))).is_denied()
+
+    assert evaluate(p, ctx_request(Attr.text("path", "/workspace/src/a.blood"))).is_allowed()
+    assert evaluate(p, ctx_request(Attr.text("other", "x"))).is_allowed()
+}
+
+test "forbid conditions deny on attributes of the wrong type" {
+    let conds: Vec<Condition> = [
+        .AttrEq { target: .Context, key: "k", value: .Bool(true) },
+        .AttrIn { target: .Context, key: "k", values: ["x"] },
+        .AttrIntGte { target: .Context, key: "k", min: 5i64 },
+        .AttrIntLte { target: .Context, key: "k", max: 5i64 },
+    ]
+    for c in conds {
+        let p = PolicySet.new()
+            .with_rule(Rule.permit("write"))
+            .with_rule(Rule.forbid("f").when(c.clone()))
+        assert evaluate(p, ctx_request(Attr.str_list("k", ["x"]))).is_denied()
+        assert evaluate(p, ctx_request(Attr.text("unrelated", "x"))).is_allowed()
+    }
+}
+
+test "malformed input never satisfies a permit, even through negation" {
+    let under: Condition = .AttrPathUnder { target: .Context, key: "path", root: "/secret" }
+    let p = PolicySet.new().with_rule(Rule.permit("not_secret").when(Condition.not(under)))
+    assert evaluate(p, ctx_request(Attr.text("path", "/public/a"))).is_allowed()
+    assert evaluate(p, ctx_request(Attr.text("path", "secret/a"))).is_denied()
+}
+
+test "forbid on a PathUnder resource matcher denies malformed ids only when the rule applies" {
+    let p = PolicySet.new()
+        .with_rule(Rule.permit("all_reads").on_action(.Exact("read")))
+        .with_rule(Rule.forbid("admin").on_resource_kind(.Exact("HttpRoute")).on_resource_id(.PathUnder("/admin")))
+    let who = Principal.new("User", "u")
+    assert evaluate(p, Request.new(who.clone(), "read", Resource.new("HttpRoute", "/../admin"))).is_denied()
+    assert evaluate(p, Request.new(who.clone(), "read", Resource.new("HttpRoute", "/public"))).is_allowed()
+    assert evaluate(p, Request.new(who, "read", Resource.new("Invoice", "inv_1"))).is_allowed()
+}

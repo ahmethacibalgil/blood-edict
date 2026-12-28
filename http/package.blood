@@ -4,7 +4,7 @@
 /// returning `401` JSON when unauthenticated and `403` JSON when denied before invoking the inner app.
 Package {
     name: "edict.http"
-    version: "0.0.1"
+    version: "0.0.2"
     src: "."
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]

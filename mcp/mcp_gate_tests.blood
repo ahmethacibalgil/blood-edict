@@ -137,3 +137,29 @@ test "malformed, non-object, trailing, and duplicate-key JSON fail closed even u
         assert dup_res is .Err(edict.Denied { kind: .InvalidInput, .. })
     }
 }
+
+test "non-scalar values for listed argument keys fail closed instead of being dropped" {
+    let policy = edict.PolicySet.new()
+        .with_rule(edict.Rule.permit("read").on_action(.Exact("mcp:tool:fs.read")))
+        .with_rule(edict.Rule.forbid("passwd").when(.AttrEq { target: .Context, key: "path", value: .Str("/etc/passwd") }))
+    let agent = edict.Principal.new("Agent", "coder")
+
+    provide { edict.Authorizer.Static(policy) } {
+        for args in ["{\"path\":\"/etc/passwd\"}", "{\"path\":[\"/etc/passwd\"]}", "{\"path\":{\"p\":\"/etc/passwd\"}}", "{\"path\":1.5}"] {
+            let .Some(call) = make_tool_call("fs.read", args)? else {
+                assert false
+                return
+            }
+            assert gate_tool_call(agent.clone(), call, ["path"]) is .Some(_)
+        }
+
+        // Unlisted keys may hold any JSON value; null counts as absent.
+        for args in ["{\"path\":\"/tmp/a\",\"opts\":[1,2]}", "{\"path\":null}"] {
+            let .Some(call) = make_tool_call("fs.read", args)? else {
+                assert false
+                return
+            }
+            assert gate_tool_call(agent.clone(), call, ["path"]) is .None
+        }
+    }
+}

@@ -4,7 +4,7 @@
 /// with safe top-level JSON argument extraction and fail-closed `mcp.Tool.Result.error` gating.
 Package {
     name: "edict.mcp"
-    version: "0.0.1"
+    version: "0.0.2"
     src: "."
     caps: []
     test_caps: []

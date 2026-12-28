@@ -6,7 +6,7 @@
 /// static policy linting, and compile-time `service Authorizer` dependency injection.
 Package {
     name: "edict"
-    version: "0.0.1"
+    version: "0.0.2"
     src: "."
     caps: []
     test_caps: []
