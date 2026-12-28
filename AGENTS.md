@@ -1,6 +1,6 @@
 # blood-edict — Agent Integration Guide
 
-Pure-Blood, fail-closed, `pkg/verify`-checked authorization & policy engine for Blood `v0.0.25`.
+Pure-Blood, fail-closed, `pkg/verify`-checked authorization & policy engine for Blood `v0.0.26`.
 
 ## Workspace Layout
 
@@ -15,25 +15,25 @@ Pure-Blood, fail-closed, `pkg/verify`-checked authorization & policy engine for 
 Core only (`caps: []`, zero grants required):
 
 ```blood
-Dep { name: "edict", source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.2", path: "core" } }
+Dep { name: "edict", source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.3", path: "core" } }
 ```
 
 Test-only finite-universe policy checking (`test_deps`):
 
 ```blood
-Dep { name: "edict.verify", source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.2", path: "verify" } }
+Dep { name: "edict.verify", source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.3", path: "verify" } }
 ```
 
 Optional MCP gate (`caps: []`, zero grants):
 
 ```blood
-Dep { name: "edict.mcp", source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.2", path: "mcp" } }
+Dep { name: "edict.mcp", source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.3", path: "mcp" } }
 ```
 
 Optional HTTP Guard (requires matching `caps` ceiling and transitive `workspace.blood` `grants` for `http` -> `schedule`/`tls`/`tls.io`):
 
 ```blood
-Dep { name: "edict.http", source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.2", path: "http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "edict.http", source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.3", path: "http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
 ## Key Invariants

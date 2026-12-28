@@ -2,13 +2,13 @@
 
 **Pure-Blood, fail-closed, `pkg/verify`-checked authorization & policy engine for [Blood](https://github.com/anomalyco/blood).**
 
-![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-991b1b)
+![Blood v0.0.26](https://img.shields.io/badge/Blood-v0.0.26-991b1b)
 ![Capabilities: caps []](https://img.shields.io/badge/caps-%5B%5D%20(core%2Fverify%2Fmcp)-0f172a)
 ![Zero FFI](https://img.shields.io/badge/FFI-Zero-15803d)
 ![License: MIT](https://img.shields.io/badge/license-MIT-15803d)
 
 > [!WARNING]
-> **Pre-alpha (`v0.0.2`).** Tested with Blood `v0.0.25`. Blood itself has no backward compatibility before 1.0; pin `toolchain: "0.0.25"` in `workspace.blood`.
+> **Pre-alpha (`v0.0.3`).** Tested with Blood `v0.0.26`. Blood itself has no backward compatibility before 1.0; pin `toolchain: "0.0.26"` in `workspace.blood`.
 
 ---
 
@@ -41,7 +41,7 @@ Authorization libraries exist in every language, but Blood's design unlocks four
 Paste this into your coding agent:
 
 ```text
-Add blood-edict from https://github.com/ahmethacibalgil/blood-edict@v0.0.2 (read AGENTS.md first). Add `edict` to dependencies (and `edict.verify` to `test_deps`), lock dependencies, and verify with a working authorization test.
+Add blood-edict from https://github.com/ahmethacibalgil/blood-edict@v0.0.3 (read AGENTS.md first). Add `edict` to dependencies (and `edict.verify` to `test_deps`), lock dependencies, and verify with a working authorization test.
 ```
 
 ---
@@ -74,16 +74,16 @@ blood-edict/
 
 ```sh
 # 1. Core policy engine (caps: [], zero grants required)
-blood pkg add github:ahmethacibalgil/blood-edict@v0.0.2 --name edict --path core
+blood pkg add github:ahmethacibalgil/blood-edict@v0.0.3 --name edict --path core
 
 # 2. Optional: policy verifier & algebra fuzzer (add as test dependency)
-blood pkg add github:ahmethacibalgil/blood-edict@v0.0.2 --name edict.verify --path verify --test
+blood pkg add github:ahmethacibalgil/blood-edict@v0.0.3 --name edict.verify --path verify --test
 
 # 3. Optional: MCP tool gate (caps: [], zero grants required)
-blood pkg add github:ahmethacibalgil/blood-edict@v0.0.2 --name edict.mcp --path mcp
+blood pkg add github:ahmethacibalgil/blood-edict@v0.0.3 --name edict.mcp --path mcp
 
 # 4. Optional: HTTP Guard middleware (requires matching caps ceiling + workspace grants; see below)
-blood pkg add github:ahmethacibalgil/blood-edict@v0.0.2 --name edict.http --path http \
+blood pkg add github:ahmethacibalgil/blood-edict@v0.0.3 --name edict.http --path http \
   --caps Clock,Fs,Net,Process,Random,Scheduler
 
 blood pkg lock
@@ -108,13 +108,13 @@ Package {
     deps: [
         Dep {
             name: "edict"
-            source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.2", path: "core" }
+            source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.3", path: "core" }
         }
     ]
     test_deps: [
         Dep {
             name: "edict.verify"
-            source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.2", path: "verify" }
+            source: .Git { url: "https://github.com/ahmethacibalgil/blood-edict.git", tag: "v0.0.3", path: "verify" }
         }
     ]
 }

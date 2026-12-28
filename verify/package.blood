@@ -4,7 +4,7 @@
 /// Add this package to `test_deps` so model-checking code never enters production binaries.
 Package {
     name: "edict.verify"
-    version: "0.0.2"
+    version: "0.0.3"
     src: "."
     caps: []
     test_caps: []
