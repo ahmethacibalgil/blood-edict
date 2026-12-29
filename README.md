@@ -1,5 +1,7 @@
 # blood-edict
 
+[![BloodPkg](https://bloodpkg.org/badge/ahmethacibalgil/blood-edict.svg)](https://bloodpkg.org/pkg/ahmethacibalgil/blood-edict/)
+
 **Pure-Blood, fail-closed, `pkg/verify`-checked authorization & policy engine for [Blood](https://github.com/anomalyco/blood).**
 
 ![Blood v0.0.26](https://img.shields.io/badge/Blood-v0.0.26-991b1b)
